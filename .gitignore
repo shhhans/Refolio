@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Test / lint / type caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment and secrets
+.env
+.env.*
+*.key
+*.pem
+secrets*
+
+# Large raw samples and datasets (never commit; keep outside repo or ignored)
+*.pdf
+data/
+samples/
+datasets/
+fixtures-large/
+
+# Temporary outputs
+*.log
+tmp/
+out/
+temp/

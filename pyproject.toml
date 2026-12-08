@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "refolio"
+version = "0.1.0"
+description = "Document parse repair agent and evaluation harness: semantic patches over a DoclingDocument PageIR with hard invariants and full auditability."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "shhhans" }]
+dependencies = [
+    "pydantic>=2",
+    "fastapi>=0.110",
+    "python-multipart>=0.0.9",
+    "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.10",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+refolio = "refolio.service.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/refolio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
+# E501 (line length) is enforced via formatter config; keep code within 100.
+ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may use long fixture lines and non-ASCII ids/text.
+"tests/*" = ["E501", "RUF001"]
+# BBox field names l/t/r/b are the fixed DoclingDocument contract (task requirement).
+"src/refolio/core/page_ir.py" = ["E741"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = ["src"]
+explicit_package_bases = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_decorators = true
+
+# Tests exercise payload shapes via pydantic union payloads; runtime guarantees
+# make per-variant narrowing there pure noise. Source stays strict.
+[[tool.mypy.overrides]]
+module = "tests.*"
+strict = false
+check_untyped_defs = true
+disallow_untyped_defs = false
+disallow_any_generics = false
+disallow_untyped_calls = false
+warn_return_any = false
+disable_error_code = ["union-attr", "import-not-found", "no-any-return"]
