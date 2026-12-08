@@ -19,9 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8",
-    "ruff>=0.6",
-    "mypy>=1.10",
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
     "httpx>=0.27",
 ]
 
@@ -44,6 +44,11 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
 # E501 (line length) is enforced via formatter config; keep code within 100.
 ignore = []
+
+[tool.ruff.lint.isort]
+# Explicit first-party sections: identical ordering on every machine / CI
+# runner, independent of ruff's runtime inference.
+known-first-party = ["refolio", "tests"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests may use long fixture lines and non-ASCII ids/text.

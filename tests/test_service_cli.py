@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from tests.conftest import load_minimal_doc
 
 from refolio.core.run_config import RunConfig, StrategySpec
 from refolio.service.cli import main as cli_main
@@ -16,6 +15,7 @@ from refolio.service.http_api import create_app
 from refolio.service.pipeline import run_repair
 from refolio.strategy.base import StrategyContext
 from refolio.strategy.noop import NoOpStrategy
+from tests.conftest import load_minimal_doc
 
 
 class StubParseBackend:
