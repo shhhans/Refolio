@@ -25,8 +25,15 @@ Design notes
   ``prov[0].bbox`` with ``coord_origin`` is kept verbatim; image resources
   keep legal ``data:`` / ``http(s)://`` URIs.
 - Block model mirrors Readeva's consumption exactly:
-  - list blocks merge only *adjacent* ``list_item`` nodes sharing the same
-    ``ordered`` flag (Readeva ``pushListItem`` splits on ``ordered`` change);
+  - one shared ``pendingList`` spans the whole body tree (like docling.js):
+    list blocks merge *adjacent* ``list_item`` nodes with the same
+    ``ordered`` flag across list-group and container boundaries; recursion
+    into ``list`` / ``section`` / ``group`` and in-body furniture nodes do
+    not flush it — only a visible non-list block, an ``ordered`` change, or
+    the end of the walk does;
+  - recursion follows docling.js label logic (``list`` / ``section`` /
+    ``group`` only); visible non-item nodes inside list groups are flushed
+    and emitted (never dropped);
   - nodes nested inside ``picture`` / ``table`` subtrees (e.g. structural
     caption children) are *never* promoted to reader-visible blocks — Readeva
     does not descend into those subtrees; they pass through untouched.
@@ -73,8 +80,23 @@ from refolio.core.refs import (
 
 # Unknown labels fall into paragraph blocks; they are never dropped, they
 # surface as paragraphs and their raw node passes through untouched.
-_LIST_GROUP_LABELS = ("list",)
-_TRANSPARENT_GROUP_LABELS = ("group", "section")
+#: Labels whose nodes walkChildren recurses into (exactly docling.js).
+_RECURSIVE_GROUP_LABELS = ("list", "section", "group")
+
+#: Labels Readeva renders as plain paragraphs (verbatim from docling.js).
+_PARAGRAPH_LABELS = {
+    "paragraph",
+    "text",
+    "caption",
+    "footnote",
+    "code",
+    "formula",
+    "key_value_item",
+    "form_item",
+    "checkbox_selected",
+    "checkbox_unselected",
+    "section_header_content",
+}
 
 
 def block_id_from_ref(ref: str) -> str:
@@ -95,8 +117,6 @@ def is_furniture_node(node: dict[str, Any]) -> bool:
     return node.get("label") in FURNITURE_LABELS
 
 
-def is_list_group_node(node: dict[str, Any]) -> bool:
-    return node.get("label") in _LIST_GROUP_LABELS or node.get("name") in _LIST_GROUP_LABELS
 
 
 # ----------------------------------------------------------------------
@@ -118,6 +138,10 @@ class _Decoder:
         self._body_order = 0
         self._furniture_order = 0
         self._id_counts: dict[str, int] = {}
+        # shared pendingList state (spans the whole body tree, like Readeva)
+        self._pending_items: list[str] = []
+        self._pending_ordered: bool | None = None
+        self._pending_carriers: list[str] = []
 
     # -- helpers -------------------------------------------------------
     def _allocate_block_id(self, ref: str) -> str:
@@ -190,7 +214,16 @@ class _Decoder:
 
     # -- body walk -----------------------------------------------------
     def walk(self) -> None:
-        self._walk_body("#/body", group_ref=None)
+        """Body walk with one Readeva-faithful shared ``pendingList``.
+
+        Mirrors ``server/docling.js`` ``walkChildren`` exactly: the pending
+        list survives recursion into ``list`` / ``section`` / ``group``
+        containers and is *not* flushed by in-body furniture nodes; it is
+        flushed only by a visible non-list block, an ``ordered`` flag change
+        (``pushListItem``), or the end of the body walk.
+        """
+        self.walk_children(self.store.children("#/body"), group_ref=None)
+        self._flush_pending_list()
         for ref in self.store.children("#/furniture"):
             self._emit_furniture_subtree(ref)
 
@@ -199,42 +232,107 @@ class _Decoder:
         for child in self.store.children(ref):
             self._emit_furniture_subtree(child)
 
-    def _walk_body(self, parent_ref: str, group_ref: str | None) -> None:
-        """Route the children of one tree level.
+    def _body_root_carrier(self, ref: str) -> str | None:
+        """Climb from ``ref`` to the ``#/body`` child that carries it."""
+        current = ref
+        while True:
+            parent = self.store.parent_ref(current)
+            if parent is None:
+                return None
+            if parent == "#/body":
+                return current
+            if parent == "#/furniture":
+                return None
+            current = parent
 
-        ``list_item`` runs are buffered and flushed as list blocks — but a
-        run *splits* whenever the ``enumerated`` flag changes, mirroring
-        Readeva's ``pushListItem`` behavior.
+    # -- shared pendingList state (Readeva pushListItem / flushList) -----
+    def _push_list_item(self, ref: str) -> None:
+        node = self.store.node(ref)
+        ordered = node.get("enumerated") is True
+        if self._pending_ordered is not None and ordered != self._pending_ordered:
+            self._flush_pending_list()
+        self._pending_items.append(ref)
+        if self._pending_ordered is None:
+            self._pending_ordered = ordered
+        carrier = self._body_root_carrier(ref)
+        if carrier is not None and carrier not in self._pending_carriers:
+            self._pending_carriers.append(carrier)
+
+    def _flush_pending_list(self) -> None:
+        if not self._pending_items:
+            self._pending_items = []
+            self._pending_ordered = None
+            self._pending_carriers = []
+            return
+        items = list(self._pending_items)
+        ordered = bool(self._pending_ordered)
+        parents = {self.store.parent_ref(ref) for ref in items}
+        anchor: str
+        group_anchored = False
+        if len(parents) == 1:
+            parent = next(iter(parents))
+            if parent is not None and parent not in ("#/body", "#/furniture"):
+                parent_node = self.store.node(parent)
+                if parent_node.get("label") in _RECURSIVE_GROUP_LABELS:
+                    # single complete list group carries the block
+                    group_anchored = True
+                    anchor = parent
+                else:
+                    anchor = self._pending_carriers[0] if self._pending_carriers else items[0]
+            else:
+                anchor = self._pending_carriers[0] if self._pending_carriers else items[0]
+        else:
+            # cross-container merge: anchor at the first body-root carrier
+            anchor = self._pending_carriers[0] if self._pending_carriers else items[0]
+        first = self.store.node(items[0])
+        self._add_block(
+            IRBlock(
+                id=self._allocate_block_id(anchor),
+                kind="list",
+                payload=ListPayload(
+                    items=[self._list_item(r) for r in items],
+                    ordered=ordered,
+                    item_refs=items,
+                    group_anchored=group_anchored,
+                ),
+                group_id=anchor if group_anchored else None,
+                provenance=self._provenance_of(first),
+                raw_anchor=RawAnchor(
+                    self_ref=anchor,
+                    snapshot_id="source",
+                    parent_ref=self.store.parent_ref(anchor),
+                ),
+            )
+        )
+        self._pending_items = []
+        self._pending_ordered = None
+        self._pending_carriers = []
+
+    # -- unified body walk ---------------------------------------------
+    def walk_children(self, child_refs: list[str], group_ref: str | None) -> None:
+        """Readeva-faithful traversal of one tree level.
+
+        Routing order is exactly ``walkChildren``: furniture (recorded to the
+        furniture list, pending list untouched) -> list_item (shared pending
+        list) -> recursive group containers (recursed, pending list untouched)
+        -> everything else flushes the pending list and dispatches by label
+        (table / picture / heading / paragraph); unknown labels without text
+        are dropped exactly like docling.js.
         """
-        run: list[str] = []
-        run_ordered: bool | None = None
-
-        def flush_run() -> None:
-            nonlocal run, run_ordered
-            if run:
-                self._emit_run_list(run, parent_ref, group_ref, ordered=bool(run_ordered))
-            run = []
-            run_ordered = None
-
-        for ref in self.store.children(parent_ref):
+        for ref in child_refs:
             node = self.store.node(ref)
             if is_furniture_node(node):
-                flush_run()
                 self._furniture_block(ref)
                 continue
             label = node.get("label")
             if label == "list_item":
-                ordered = node.get("enumerated") is True
-                if run_ordered is not None and ordered != run_ordered:
-                    flush_run()
-                run.append(ref)
-                if run_ordered is None:
-                    run_ordered = ordered
+                self._push_list_item(ref)
                 continue
-            flush_run()
-            if is_list_group_node(node):
-                self._emit_group_list(ref, group_ref)
-            elif label == "table":
+            if label in _RECURSIVE_GROUP_LABELS:
+                self.walk_children(self.store.children(ref), group_ref=ref)
+                continue
+            self._flush_pending_list()
+            if label == "table":
                 self._emit_table(ref, group_ref)
             elif label == "picture":
                 self._emit_picture(ref, group_ref)
@@ -242,21 +340,9 @@ class _Decoder:
                 self._emit_heading(ref, group_ref, default_level=1)
             elif label == "section_header":
                 self._emit_heading(ref, group_ref, default_level=2)
-            elif self._is_transparent_container(ref, node):
-                # group/section containers recurse transparently; blocks
-                # inside keep a group_id pointing at this container.
-                self._walk_body(ref, group_ref=ref)
-            else:
+            elif label in _PARAGRAPH_LABELS or isinstance(node.get("text"), str):
                 self._emit_paragraph_like(ref, group_ref)
-        flush_run()
-
-    def _is_transparent_container(self, ref: str, node: dict[str, Any]) -> bool:
-        if self.store.container_of(ref) == "groups":
-            return True
-        return node.get("label") in _TRANSPARENT_GROUP_LABELS or node.get("name") in (
-            "group",
-            "section",
-        )
+            # else: unknown label without text -> dropped like docling.js
 
     def _emit_heading(self, ref: str, group_ref: str | None, *, default_level: int) -> None:
         node = self.store.node(ref)
@@ -285,83 +371,6 @@ class _Decoder:
                 raw_anchor=self._anchor(ref),
             )
         )
-
-    def _emit_run_list(
-        self, item_refs: list[str], parent_ref: str, group_ref: str | None, *, ordered: bool
-    ) -> None:
-        """A run of sibling ``list_item`` nodes outside a list group.
-
-        All items in the run share the same ``enumerated`` flag (the decoder
-        splits runs on flag changes to mirror Readeva).
-        """
-        anchor = item_refs[0]
-        first = self.store.node(anchor)
-        items = [self._list_item(r) for r in item_refs]
-        self._add_block(
-            IRBlock(
-                id=self._allocate_block_id(anchor),
-                kind="list",
-                payload=ListPayload(
-                    items=items,
-                    ordered=ordered,
-                    item_refs=list(item_refs),
-                    group_anchored=False,
-                ),
-                group_id=group_ref,
-                provenance=self._provenance_of(first),
-                raw_anchor=RawAnchor(self_ref=anchor, snapshot_id="source", parent_ref=parent_ref),
-            )
-        )
-
-    def _emit_group_list(self, group_ref: str, enclosing_group: str | None) -> None:
-        """A Docling list group node: one list block per same-``ordered`` run.
-
-        Readeva walks group children through the same ``pushListItem`` logic,
-        so a group whose items carry mixed ``enumerated`` flags produces
-        several list blocks. All segments stay anchored at the group node;
-        the raw tree is untouched (segments are a pure IR view).
-        """
-        current: list[str] = []
-        current_ordered: bool | None = None
-
-        def flush_segment() -> None:
-            nonlocal current, current_ordered
-            if current:
-                seg_first = self.store.node(current[0])
-                self._add_block(
-                    IRBlock(
-                        id=self._allocate_block_id(group_ref),
-                        kind="list",
-                        payload=ListPayload(
-                            items=[self._list_item(r) for r in current],
-                            ordered=seg_first.get("enumerated") is True,
-                            item_refs=list(current),
-                            group_anchored=True,
-                        ),
-                        group_id=enclosing_group,
-                        provenance=self._provenance_of(seg_first),
-                        raw_anchor=self._anchor(group_ref),
-                    )
-                )
-            current = []
-            current_ordered = None
-
-        for child in self.store.children(group_ref):
-            child_node = self.store.node(child)
-            if child_node.get("label") == "list_item" and not is_furniture_node(child_node):
-                ordered = child_node.get("enumerated") is True
-                if current_ordered is not None and ordered != current_ordered:
-                    flush_segment()
-                current.append(child)
-                if current_ordered is None:
-                    current_ordered = ordered
-            else:
-                flush_segment()
-                if is_furniture_node(child_node):
-                    self._furniture_block(child)
-                else:
-                    self._walk_body(child, group_ref=group_ref)
-        flush_segment()
 
     def _list_item(self, ref: str) -> ListItem:
         node = self.store.node(ref)

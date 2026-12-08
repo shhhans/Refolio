@@ -248,6 +248,23 @@ class NodeStore:
             out.extend(self.iter_subtree(child))
         return out
 
+    def body_root_carrier(self, ref: str) -> str | None:
+        """Climb from ``ref`` to the ``#/body`` child that carries it.
+
+        Returns ``None`` when ``ref`` is not attached under the body root
+        (furniture-resident or detached nodes).
+        """
+        current = ref
+        while True:
+            parent = self.parent_ref(current)
+            if parent is None:
+                return None
+            if parent == "#/body":
+                return current
+            if parent == "#/furniture":
+                return None
+            current = parent
+
     def container_of(self, ref: str) -> str | None:
         try:
             kind, _key = parse_node_ref(ref)

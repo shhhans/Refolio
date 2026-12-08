@@ -175,6 +175,16 @@ def op_set_furniture(state: OpState, patch: Patch) -> None:
         _require_kind(block, (*TEXT_BLOCK_KINDS, "furniture"), "set_furniture")
     ref = _anchor_ref(block)
     node = state.store.node(ref)
+    # ---- validation phase ends here: nothing below may fail a precondition
+    if to_furniture:
+        if state.store.parent_ref(ref) == "#/furniture":
+            raise PatchConflictError(
+                f"set_furniture: block {block.id!r} is already a furniture block"
+            )
+    elif state.store.parent_ref(ref) == "#/body":
+        raise PatchConflictError(f"set_furniture: block {block.id!r} is already a body block")
+    # ---- mutation phase (validate-before-mutate: ensure_furniture_root is
+    # the first mutation and runs strictly after every check) ----
     if to_furniture:
         root_ref = state.store.ensure_furniture_root()
         state.store.detach(ref)
@@ -182,8 +192,6 @@ def op_set_furniture(state: OpState, patch: Patch) -> None:
         node["label"] = patch.payload["sub_role"]
         state.store.attach(ref, root_ref)
     else:
-        if state.store.parent_ref(ref) == "#/body":
-            raise PatchConflictError(f"set_furniture: block {block.id!r} is already a body block")
         state.store.detach(ref)
         node["content_layer"] = "body"
         node["label"] = "text"
@@ -192,11 +200,28 @@ def op_set_furniture(state: OpState, patch: Patch) -> None:
 
 
 def _top_level_body_block_refs(state: OpState, block: IRBlock) -> list[str]:
-    """Node refs a top-level body block occupies among the body root children."""
-    anchor = _anchor_ref(block)
-    if isinstance(block.payload, ListPayload) and not block.payload.group_anchored:
-        return list(block.payload.item_refs)
-    return [anchor]
+    """Body-root slot refs a top-level block occupies.
+
+    List blocks may span containers after cross-container merges: each item
+    ref is climbed to its ``#/body``-root ancestor (the item itself, or the
+    group container carrying it) so reorder moves the *top-level* nodes.
+    Non-list blocks occupy their own anchor slot.
+    """
+    if not isinstance(block.payload, ListPayload):
+        return [_anchor_ref(block)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for ref in block.payload.item_refs:
+        carrier = state.store.body_root_carrier(ref)
+        if carrier is None:
+            raise PatchConflictError(
+                f"reorder: block {block.id!r} item {ref!r} is not attached under "
+                "the body root and cannot be reordered"
+            )
+        if carrier not in seen:
+            seen.add(carrier)
+            out.append(carrier)
+    return out
 
 
 def op_reorder(state: OpState, patch: Patch) -> None:
