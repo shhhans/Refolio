@@ -58,7 +58,8 @@ class HybridBaselineStrategy:
 
         merged, resolutions = merge_with_conflict_resolution(rule_patches, llm_patches, policy)
         notes.extend(resolutions)
-        merged = reconcile_furniture_and_reorder(merged)
+        merged, reconcile_notes = reconcile_furniture_and_reorder(merged)
+        notes.extend(reconcile_notes)
         notes.append(
             f"hybrid_baseline: policy={policy}; rule={len(rule_patches)} llm={len(llm_patches)} "
             f"-> merged={len(merged)} patches"

@@ -22,6 +22,13 @@ Proposals (structure only, never text rewrites):
    top-level body blocks. Cross-column spanning blocks (titles, banners)
    act as section separators and are never swallowed into a column.
 
+Edge bands are computed against the **physical page dimensions** from the
+PageIR (``pages[...].size``). When the document carries no usable physical
+size, furniture detection is disabled entirely (a conservative no-harm
+default: the content bounding box never impersonates the page edge). Any
+furniture/reorder reconciliation rewrite or rejection is reported
+explicitly in the audit notes.
+
 Conservative no-harm defaults: pages without clear signals get empty
 patch lists (clean pages are never touched), every threshold is a
 ``RunConfig.strategy_params`` entry, and any untrustworthy geometry
@@ -83,23 +90,29 @@ class RuleBaselineStrategy:
         params = _params_of(context)
         page_ir = context.page_ir
         geometry = PageGeometry.from_page_ir(page_ir)
+        notes = context.telemetry.strategy_notes
         patches: list[Patch] = []
         if not geometry.usable:
-            context.telemetry.strategy_notes.append(
-                f"rule_baseline: no proposals ({geometry.unusable_reason})"
-            )
+            notes.append(f"rule_baseline: no proposals ({geometry.unusable_reason})")
             return patches
         if params["furniture_enabled"]:
-            patches.extend(_furniture_patches(page_ir, geometry, params))
+            if geometry.has_physical_size:
+                patches.extend(_furniture_patches(page_ir, geometry, params))
+            else:
+                # conservative: without physical page dimensions the content
+                # bounding box must not impersonate page edges
+                notes.append(
+                    "rule_baseline: no physical page size in PageIR; edge-band furniture "
+                    "detection disabled (no content-bbox page-edge impersonation)"
+                )
         if params["reorder_enabled"]:
             reorder = _reorder_patch(page_ir, geometry, params)
             if reorder is not None:
                 patches.append(reorder)
-        patches = reconcile_furniture_and_reorder(patches)
+        patches, reconcile_notes = reconcile_furniture_and_reorder(patches)
+        notes.extend(reconcile_notes)
         if not patches:
-            context.telemetry.strategy_notes.append(
-                "rule_baseline: no clear geometric signal; proposing nothing"
-            )
+            notes.append("rule_baseline: no clear geometric signal; proposing nothing")
         return patches
 
 
@@ -121,7 +134,7 @@ def _furniture_patches(
     params: dict[str, Any],
 ) -> list[Patch]:
     band = float(params["furniture_band"])
-    gap = float(params["furniture_gap_frac"]) * geometry.content_height
+    gap = float(params["furniture_gap_frac"]) * geometry.vertical_scale()
     max_chars = int(params["furniture_max_chars"])
     min_signals = int(params["furniture_min_signals"])
 

@@ -29,7 +29,7 @@ Hard behavior contracts:
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from refolio.core.page_ir import (
@@ -53,6 +53,7 @@ from refolio.strategy.llm_client import (
     chat_completion,
     encode_page_image,
     resolve_provider,
+    sanitize,
 )
 
 STRATEGY_NAME = "llm_baseline"
@@ -137,6 +138,10 @@ class LLMBaselineStrategy:
         params: dict[str, Any],
         notes: list[str],
     ) -> list[Patch]:
+        # the effective prompt version is auditable even when the run degrades
+        # before any request (no provider / oversized page)
+        prompt_version = _prompt_version_of(params, notes)
+        context.telemetry.prompt_version = prompt_version
         provider = resolve_provider(params)
         if provider is None:
             notes.append(
@@ -144,16 +149,20 @@ class LLMBaselineStrategy:
             )
             return []
 
+        def audit(note: str) -> str:
+            """Every audit note is key-redacted before it leaves the strategy."""
+            return sanitize(note, (provider.api_key,))
+
         messages, request_notes = build_messages(
             context.page_ir,
             page_image_path=context.page_image_path,
             use_vision=bool(params["use_vision"]),
-            prompt_version=str(params["prompt_version"]),
+            prompt_version=prompt_version,
             max_block_chars=int(params["max_block_chars"]),
             max_prompt_chars=int(params["max_prompt_chars"]),
             max_image_bytes=int(params["max_image_bytes"]),
         )
-        notes.extend(request_notes)
+        notes.extend(audit(note) for note in request_notes)
         if messages is None:
             return []
 
@@ -163,15 +172,20 @@ class LLMBaselineStrategy:
             timeout_s=float(params["timeout_s"]),
             temperature=float(params["temperature"]),
         )
-        _record_telemetry(context, response, notes)
+        _record_telemetry(context, response, audit)
 
         if response.error is not None:
-            notes.append(f"llm_baseline: request failed; degraded to no-op ({response.error})")
+            notes.append(
+                audit(f"llm_baseline: request failed; degraded to no-op ({response.error})")
+            )
             return []
 
         patches, parse_notes = parse_llm_patches(response.content, context.page_ir)
-        notes.extend(parse_notes)
-        patches = _dedupe(patches, notes)
+        # parse notes interpolate model-controlled text (ops, block ids):
+        # redact the configured key before anything reaches the audit
+        notes.extend(audit(note) for note in parse_notes)
+        patches, dedupe_notes = _dedupe(patches)
+        notes.extend(audit(note) for note in dedupe_notes)
         if not patches and not parse_notes:
             notes.append("llm_baseline: model proposed no patches")
         return patches
@@ -217,15 +231,25 @@ def build_messages(
             entry["bbox"] = prov_entry
         blocks_view.append(entry)
 
+    if geometry.usable and geometry.has_physical_size:
+        bbox_note = (
+            "bbox: normalized top-left coordinates (x/y in [0,1], y grows downward, "
+            "relative to the physical page dimensions)"
+        )
+    elif geometry.usable:
+        bbox_note = (
+            "bbox: normalized top-left coordinates (x/y in [0,1], y grows downward, "
+            "relative to the observed content span; no physical page size available)"
+        )
+    else:
+        bbox_note = (
+            "bbox: raw parser coordinates (geometry unreliable); "
+            "coord_origin field gives the convention"
+        )
     user_payload: dict[str, Any] = {
         "prompt_version": prompt_version,
         "page_no": page_ir.page_no,
-        "bbox_note": (
-            "bbox: normalized top-left coordinates (x/y in [0,1], y grows downward, "
-            "relative to the page's content span)"
-            if geometry.usable
-            else "bbox: raw parser coordinates; coord_origin field gives the convention"
-        ),
+        "bbox_note": bbox_note,
         "blocks": blocks_view,
     }
     text_part = json.dumps(user_payload, ensure_ascii=False)
@@ -513,8 +537,9 @@ def _check_payload(
 # ----------------------------------------------------------------------
 # strategy plumbing
 # ----------------------------------------------------------------------
-def _dedupe(patches: list[Patch], notes: list[str]) -> list[Patch]:
+def _dedupe(patches: list[Patch]) -> tuple[list[Patch], list[str]]:
     """Keep the first patch per conflict scope; duplicate scopes are dropped."""
+    notes: list[str] = []
     seen: dict[tuple[str | frozenset[str], ...], str] = {}
     out: list[Patch] = []
     for patch in patches:
@@ -528,27 +553,49 @@ def _dedupe(patches: list[Patch], notes: list[str]) -> list[Patch]:
             continue
         seen[scope] = patch.describe()
         out.append(patch)
-    return out
+    return out, notes
 
 
 def _record_telemetry(
     context: StrategyContext,
     response: ChatResponse,
-    notes: list[str],
+    audit: Callable[[str], str],
 ) -> None:
-    """Fold the real request outcome into the telemetry accumulator."""
+    """Fold the real request outcome into the telemetry accumulator.
+
+    The provider-reported ``total_tokens`` is preserved verbatim (falling
+    back to ``input + output`` only when the provider reports none); the
+    mismatch (if any) is recorded in the audit notes for visibility.
+    """
     context.telemetry.record_request(
         input_tokens=response.prompt_tokens,
         output_tokens=response.completion_tokens,
         latency_ms=response.latency_ms,
+        total_tokens=response.total_tokens if response.total_tokens > 0 else None,
     )
-    if response.total_tokens and response.total_tokens != (
+    if response.total_tokens > 0 and response.total_tokens != (
         response.prompt_tokens + response.completion_tokens
     ):
-        notes.append(
-            f"llm_baseline: usage mismatch (reported total {response.total_tokens} != "
-            f"prompt+completion {response.prompt_tokens + response.completion_tokens})"
+        context.telemetry.strategy_notes.append(
+            audit(
+                f"llm_baseline: usage mismatch (provider-reported total "
+                f"{response.total_tokens} != prompt+completion "
+                f"{response.prompt_tokens + response.completion_tokens}); "
+                "provider total preserved"
+            )
         )
+
+
+def _prompt_version_of(params: dict[str, Any], notes: list[str]) -> str:
+    """Resolve the effective prompt version (audit-visible, type-checked)."""
+    value = params.get("prompt_version", DEFAULT_PROMPT_VERSION)
+    if isinstance(value, str) and value.strip():
+        return value
+    notes.append(
+        f"llm_baseline: invalid prompt_version {value!r}; using default "
+        f"{DEFAULT_PROMPT_VERSION!r}"
+    )
+    return DEFAULT_PROMPT_VERSION
 
 
 def _params_of(context: StrategyContext) -> dict[str, Any]:

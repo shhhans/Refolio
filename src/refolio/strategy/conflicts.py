@@ -101,8 +101,15 @@ def merge_with_conflict_resolution(
     return merged, notes
 
 
-def reconcile_furniture_and_reorder(patches: Sequence[Patch]) -> list[Patch]:
-    """Drop furniture-bound blocks from reorder permutations; furniture first."""
+def reconcile_furniture_and_reorder(
+    patches: Sequence[Patch],
+) -> tuple[list[Patch], list[str]]:
+    """Drop furniture-bound blocks from reorder permutations; furniture first.
+
+    Returns ``(patches, reconciliation_notes)``. Every rewrite or rejection
+    of a ``reorder`` patch is reported explicitly (original patch, removed
+    target ids, reason) — never silently swallowed.
+    """
     furniture_ids = {
         target
         for patch in patches
@@ -111,16 +118,33 @@ def reconcile_furniture_and_reorder(patches: Sequence[Patch]) -> list[Patch]:
     }
     furniture: list[Patch] = []
     others: list[Patch] = []
+    notes: list[str] = []
     for patch in patches:
         if patch.op == "reorder":
             order = patch.payload.get("order")
-            kept = [
+            raw_order = [
                 item
                 for item in (order if isinstance(order, list) else [])
-                if isinstance(item, str) and item not in furniture_ids
+                if isinstance(item, str)
             ]
+            removed = [item for item in raw_order if item in furniture_ids]
+            kept = [item for item in raw_order if item not in furniture_ids]
+            if not removed:
+                others.append(patch)
+                continue
             if len(kept) < 2:
-                continue  # nothing left to reorder
+                notes.append(
+                    f"reorder-reconcile: rejected {patch.describe()} — after removing "
+                    f"furniture-bound targets {sorted(removed)} only {len(kept)} target(s) "
+                    "remain (reorder requires >= 2); the whole patch is dropped"
+                )
+                continue  # nothing left to reorder: explicit rejection
+            notes.append(
+                f"reorder-reconcile: rewrote {patch.describe()} — removed "
+                f"furniture-bound targets {sorted(removed)} (they re-parent to the "
+                "furniture layer before reorder validates its permutation); "
+                f"effective order {kept}"
+            )
             others.append(
                 patch.model_copy(update={"payload": {"order": kept}, "target_ids": list(kept)})
             )
@@ -129,8 +153,8 @@ def reconcile_furniture_and_reorder(patches: Sequence[Patch]) -> list[Patch]:
         else:
             others.append(patch)
     if not furniture:
-        return list(others)
-    return [*furniture, *others]
+        return list(others), notes
+    return [*furniture, *others], notes
 
 
 def _describe_all(patches: list[Patch]) -> str:

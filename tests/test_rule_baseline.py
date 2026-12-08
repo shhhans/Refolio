@@ -242,8 +242,12 @@ def test_furniture_params_disable_or_widen_detection() -> None:
 # reading order
 # ----------------------------------------------------------------------
 def _single_column_doc(order: list[str], texts: dict[str, str]) -> dict:
-    """Five stacked single-column blocks; ``order`` fixes the body sequence."""
-    t_values = {"A": 720.0, "B": 680.0, "C": 640.0, "D": 600.0, "E": 560.0, "12": 560.0}
+    """Five stacked single-column blocks; ``order`` fixes the body sequence.
+
+    Content rows live in the upper half of the physical page; the "12"
+    key sits at the real physical page bottom (footer band) when used.
+    """
+    t_values = {"A": 720.0, "B": 680.0, "C": 640.0, "D": 600.0, "E": 560.0, "12": 60.0}
     nodes = []
     for i, key in enumerate(order):
         nodes.append(

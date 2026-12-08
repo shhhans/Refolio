@@ -157,9 +157,11 @@ def test_reconciliation_removes_furniture_bound_blocks_from_reorder() -> None:
         _patch("rule-f", "set_furniture", ["t4"], {"furniture": True, "sub_role": "page_number"}),
         _patch("rule-r", "reorder", ["t0", "t1", "t4"], {"order": ["t0", "t1", "t4"]}),
     ]
-    merged = reconcile_furniture_and_reorder(rule)
+    merged, notes = reconcile_furniture_and_reorder(rule)
     assert [p.op for p in merged] == ["set_furniture", "reorder"]
     assert merged[1].payload["order"] == ["t0", "t1"]
+    assert any("removed furniture-bound targets ['t4']" in note for note in notes)
+    assert any("rule-r" in note for note in notes)
 
 
 # ----------------------------------------------------------------------

@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 #: Fallback endpoints (standard OpenAI-compatible ``/chat/completions``).
@@ -63,12 +63,16 @@ _FALLBACK_PROVIDERS: tuple[tuple[str, str, str, str], ...] = (
 
 @dataclass(frozen=True)
 class ResolvedProvider:
-    """Everything needed to issue one chat-completions request."""
+    """Everything needed to issue one chat-completions request.
+
+    ``api_key`` is excluded from the repr so an accidental ``repr(provider)``
+    / log line can never expose the credential.
+    """
 
     provider: str
     base_url: str
     model: str
-    api_key: str
+    api_key: str = field(repr=False)
 
     def auth_headers(self) -> dict[str, str]:
         """Authorization headers (the only place the key is ever used)."""
@@ -183,10 +187,13 @@ def chat_completion(
 ) -> ChatResponse:
     """Issue one chat-completions request; never raises.
 
-    Any failure (HTTP error, timeout, malformed payload) becomes
+    Any failure — HTTP error, timeout, non-JSON body, malformed response
+    payload (``choices`` / ``usage`` missing or of the wrong type) — becomes
     ``ChatResponse.error`` holding a *sanitized* reason (secret values
-    redacted, no headers, no key material). A completed request always
-    reports real usage numbers when the response carries them.
+    redacted, no headers, no key material). Every issued request is
+    observable: the returned latency always covers the real elapsed time so
+    the caller can truthfully count ``model_requests`` even for degraded
+    responses. A well-formed response always reports real usage numbers.
     """
     started = time.perf_counter()
     payload: dict[str, Any] = {
@@ -205,15 +212,25 @@ def chat_completion(
             error=_failure_reason(exc, (provider.api_key,)),
         )
     latency = (time.perf_counter() - started) * 1000.0
-    usage = parsed.get("usage") or {}
-    choices = parsed.get("choices") or []
-    content = ""
-    if choices and isinstance(choices[0], dict):
+    secrets = (provider.api_key,)
+    try:
+        usage = parsed.get("usage")
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError("malformed response: 'usage' is not an object")
+        usage = usage if isinstance(usage, dict) else {}
+        choices = parsed.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("malformed response: 'choices' missing or invalid")
         message = choices[0].get("message")
-        if isinstance(message, dict):
-            content = message.get("content") or ""
-    if not isinstance(content, str):
-        content = ""
+        if not isinstance(message, dict):
+            raise ValueError("malformed response: 'choices[0].message' missing or invalid")
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+    except Exception as exc:  # malformed payloads degrade, never raise
+        return ChatResponse(
+            latency_ms=latency,
+            error=_failure_reason(exc, secrets),
+        )
     return ChatResponse(
         content=content,
         prompt_tokens=_int_or_zero(usage.get("prompt_tokens")),

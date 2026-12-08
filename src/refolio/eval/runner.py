@@ -324,4 +324,5 @@ def _build_audit(
         conflicts=tx.conflicts,
         invariant_report=tx.invariant_report,
         telemetry=telemetry,
+        prompt_version=telemetry.prompt_version,
     )
