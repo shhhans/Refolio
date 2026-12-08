@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 from refolio.eval.dataset import load_dataset
+from refolio.eval.errors import EvalRunError
 from refolio.eval.import_archive import import_archive
 from refolio.eval.report import EvalReport
 from refolio.eval.runner import resolve_strategy, run_evaluation
@@ -68,7 +69,7 @@ def _fmt(value: float | None) -> str:
 def cmd_eval_run(args: argparse.Namespace) -> int:
     try:
         resolve_strategy(args.strategy)
-    except KeyError as exc:
+    except EvalRunError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     dataset = load_dataset(args.dataset_dir)

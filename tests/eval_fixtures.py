@@ -28,6 +28,7 @@ def make_text_node(
     content_layer: str = "body",
     level: int | None = None,
     enumerated: bool | None = None,
+    marker: str | None = None,
 ) -> dict[str, Any]:
     node: dict[str, Any] = {
         "self_ref": ref,
@@ -55,6 +56,8 @@ def make_text_node(
         node["level"] = level
     if enumerated is not None:
         node["enumerated"] = enumerated
+    if marker is not None:
+        node["marker"] = marker
     return node
 
 
@@ -96,12 +99,16 @@ def make_source_document() -> dict[str, Any]:
                 "Pour the orange juice into the glass",
                 label="list_item",
                 parent="#/groups/0",
+                enumerated=True,
+                marker="1.",
             ),
             make_text_node(
                 "#/texts/4",
                 "Add two fresh ice cubes to the glass",
                 label="list_item",
                 parent="#/groups/0",
+                enumerated=True,
+                marker="2.",
             ),
             # junk hamburger-menu artifacts that gold moves to furniture
             make_text_node("#/texts/5", "Hamburger Menu Icon"),

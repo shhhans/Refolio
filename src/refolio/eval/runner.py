@@ -1,7 +1,9 @@
 """Evaluation runner: the anti-cheating execution sequence.
 
-Per case, the runner enforces this strict ordering (the anti-leakage timing
-contract — asserted by dedicated unit tests):
+The run is strictly two-phased (the anti-leakage timing contract — asserted
+by dedicated unit tests):
+
+**Phase A — candidates only (zero gold I/O):**
 
 1. ``load_source``      read ``source.docling.json`` only (never gold);
 2. ``strategy_start``   the strategy receives a :class:`StrategyContext`
@@ -9,18 +11,22 @@ contract — asserted by dedicated unit tests):
                         no gold field and no gold path, so leaking is
                         structurally impossible through the context;
 3. ``candidate_frozen`` the candidate output document is deep-copied and
-                        hashed immediately after the transaction returns;
-4. ``load_gold``        only now does the judge read ``gold.page_ir.json``;
-5. ``scored``           the five-dimension judge runs against the frozen
+                        hashed immediately after the transaction returns.
+
+**Phase B — judging (gold reads happen only here):**
+
+4. ``load_gold``        recorded *before* the read action, then
+                        ``gold.page_ir.json`` is loaded;
+5. the global anti-leakage static self-check runs
+   (:mod:`refolio.eval.leakage` — it may read gold, all candidates are
+   already frozen);
+6. ``scored``           the five-dimension judge runs against the frozen
                         candidate.
 
-Because the runner owns the only gold reads, and steps 2-3 complete before
-step 4, a strategy can never observe gold content during its execution
-window. The runner records every step in :attr:`EvalRunTrace.events` so the
+Across the whole ``run_evaluation`` chain no ``gold.page_ir.json`` byte is
+read before every strategy execution has finished and every candidate is
+frozen. The runner records every step in :attr:`EvalRunTrace.events` so the
 ordering is auditable from the report itself.
-
-The runner also performs the global anti-leakage static self-check
-(:mod:`refolio.eval.leakage`); a global failure fails every page's hard gate.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ from refolio.core.page_ir import PageIR
 from refolio.core.run_config import RunConfig, StrategySpec
 from refolio.core.transaction import TransactionResult, apply_patches
 from refolio.eval.dataset import EvalCase, EvalDataset
+from refolio.eval.errors import EvalRunError
 from refolio.eval.leakage import LeakageReport, run_leakage_check
 from refolio.eval.report import EvalReport, build_report
 from refolio.eval.scoring import PageScore, score_page
@@ -50,10 +57,13 @@ STRATEGY_REGISTRY: dict[str, type] = {"noop": NoOpStrategy}
 
 
 def resolve_strategy(name: str) -> RepairStrategy:
-    """Instantiate a registered strategy by name."""
+    """Instantiate a registered strategy by name.
+
+    Raises :class:`EvalRunError` for unknown strategy names.
+    """
     factory = STRATEGY_REGISTRY.get(name)
     if factory is None:
-        raise KeyError(f"unknown strategy {name!r}; registered: {sorted(STRATEGY_REGISTRY)}")
+        raise EvalRunError(f"unknown strategy {name!r}; registered: {sorted(STRATEGY_REGISTRY)}")
     strategy: RepairStrategy = factory()
     return strategy
 
@@ -79,16 +89,28 @@ class EvalRunTrace:
         return True
 
 
-def run_case(
+@dataclass
+class FrozenCandidate:
+    """Phase-A output of one case: the frozen candidate and its audit."""
+
+    case_id: str
+    candidate_ir: PageIR | None
+    audit: AuditRecord
+    latency_ms: float
+    telemetry: ModelTelemetry
+
+
+def run_strategy_on_case(
     case: EvalCase,
     *,
     strategy: RepairStrategy,
     config: RunConfig,
-    leakage_passed: bool,
-    leakage_failures: list[str],
     trace: EvalRunTrace,
-) -> tuple[PageScore, ModelTelemetry]:
-    """Execute one case under the anti-cheating sequence and judge it."""
+) -> FrozenCandidate:
+    """Phase A: run the strategy over one case and freeze its candidate.
+
+    Reads ``source.docling.json`` only — no gold I/O may happen here.
+    """
     case_id = case.case_id
     trace.add(f"{case_id}:load_source")
     source_doc = case.load_source_document()
@@ -103,11 +125,10 @@ def run_case(
     tx = apply_patches(source_doc, patches, mode="all-or-nothing", options=config.invariants)
     latency_ms = (time.perf_counter() - started) * 1000.0
 
-    candidate_doc: dict[str, Any] | None = None
     candidate_ir: PageIR | None = None
     if tx.accepted and tx.output_doc is not None:
-        # Freeze the candidate immediately: deep copy + hash before any gold
-        # read happens (the audit record carries the frozen output hash).
+        # Freeze the candidate immediately: deep copy + decode before any
+        # gold read can possibly happen (the audit carries the frozen hash).
         candidate_doc = copy.deepcopy(tx.output_doc)
         candidate_ir = decode_page(candidate_doc)
     audit = _build_audit(
@@ -117,40 +138,94 @@ def run_case(
         config=config,
         telemetry=telemetry,
     )
-
     trace.add(f"{case_id}:candidate_frozen")
-    gold = case.load_gold_page_ir()
-    trace.add(f"{case_id}:load_gold")
+    return FrozenCandidate(
+        case_id=case_id,
+        candidate_ir=candidate_ir,
+        audit=audit,
+        latency_ms=latency_ms,
+        telemetry=telemetry,
+    )
 
-    failures = list(_gate_failures(tx, leakage_passed, leakage_failures))
+
+def score_case(
+    case: EvalCase,
+    *,
+    frozen: FrozenCandidate,
+    leakage_passed: bool,
+    leakage_failures: list[str],
+    trace: EvalRunTrace,
+) -> PageScore:
+    """Phase B: load gold (only now) and judge the frozen candidate."""
+    case_id = case.case_id
+    # record the event *before* the read action so the trace always shows
+    # the gold load even if the read itself fails.
+    trace.add(f"{case_id}:load_gold")
+    gold = case.load_gold_page_ir()
+
+    accepted = frozen.candidate_ir is not None
+    failures = list(
+        _gate_failures_from_audit(accepted, frozen.audit, leakage_passed, leakage_failures)
+    )
     score = score_page(
         case_id=case_id,
         gold=gold,
-        candidate=candidate_ir,
-        invariants_passed=tx.accepted and tx.invariant_report.passed,
+        candidate=frozen.candidate_ir,
+        invariants_passed=accepted and frozen.audit.invariant_report.passed,
         invariant_failures=failures,
         leakage_passed=leakage_passed,
         is_clean_page=case.spec.is_clean_page,
-        latency_ms=latency_ms,
-        total_tokens=audit.telemetry.total_tokens,
-        model_requests=audit.telemetry.model_requests,
+        latency_ms=frozen.latency_ms,
+        total_tokens=frozen.audit.telemetry.total_tokens,
+        model_requests=frozen.audit.telemetry.model_requests,
     )
     trace.add(f"{case_id}:scored")
-    return score, telemetry
+    return score
 
 
-def _gate_failures(
-    tx: TransactionResult, leakage_passed: bool, leakage_failures: list[str]
+def _gate_failures_from_audit(
+    accepted: bool,
+    audit: AuditRecord,
+    leakage_passed: bool,
+    leakage_failures: list[str],
 ) -> list[str]:
-    """Hard-gate failure reasons for one case (invariants + leakage)."""
+    """Hard-gate failure reasons from a frozen audit record."""
     failures: list[str] = []
-    if not tx.accepted:
-        failures.extend(f"patch transaction rejected the batch: {c.message}" for c in tx.conflicts)
-    elif not tx.invariant_report.passed:
-        failures.extend(tx.invariant_report.violations)
+    if not accepted:
+        failures.extend(
+            f"patch transaction rejected the batch: {c.message}" for c in audit.conflicts
+        )
+    elif not audit.invariant_report.passed:
+        failures.extend(audit.invariant_report.violations)
     if not leakage_passed:
         failures.extend(leakage_failures)
     return failures
+
+
+def run_case(
+    case: EvalCase,
+    *,
+    strategy: RepairStrategy,
+    config: RunConfig,
+    leakage_passed: bool,
+    leakage_failures: list[str],
+    trace: EvalRunTrace,
+) -> tuple[PageScore, ModelTelemetry]:
+    """Run one case end-to-end (phase A + phase B) in manifest order.
+
+    Convenience wrapper over :func:`run_strategy_on_case` +
+    :func:`score_case`; ``run_evaluation`` uses the two phases explicitly so
+    that no gold byte is read before *all* candidates are frozen.
+    """
+    frozen = run_strategy_on_case(case, strategy=strategy, config=config, trace=trace)
+    score = score_case(
+        case,
+        frozen=frozen,
+        leakage_passed=leakage_passed,
+        leakage_failures=leakage_failures,
+        trace=trace,
+    )
+    return score, frozen.telemetry
 
 
 def run_evaluation(
@@ -162,6 +237,10 @@ def run_evaluation(
 ) -> tuple[EvalReport, EvalRunTrace]:
     """Run a strategy over a whole dataset and judge every page.
 
+    Strictly two-phased: phase A runs the strategy over every case and
+    freezes all candidates (zero gold I/O); phase B then runs the global
+    anti-leakage self-check and judges each page against its gold.
+
     Returns the aggregated :class:`EvalReport` plus the execution trace
     (used by tests to assert the anti-cheating ordering).
     """
@@ -171,32 +250,38 @@ def run_evaluation(
     effective_config = config or RunConfig(strategy=StrategySpec(name=strategy_label, params={}))
 
     trace = EvalRunTrace()
+
+    # ---- phase A: candidates only (no gold I/O at all) ----------------
+    frozen_cases: list[FrozenCandidate] = []
+    total_input_tokens = 0
+    total_output_tokens = 0
+    for case in dataset.cases:
+        frozen = run_strategy_on_case(case, strategy=strategy, config=effective_config, trace=trace)
+        frozen_cases.append(frozen)
+        total_input_tokens += frozen.telemetry.input_tokens
+        total_output_tokens += frozen.telemetry.output_tokens
+
+    # ---- phase B: gold loads, leakage check, judging -------------------
     trace.add("leakage:scan_start")
     leakage: LeakageReport = run_leakage_check(dataset)
     trace.add("leakage:scan_end")
 
+    # every hit, untruncated: file, line and fragment summary per entry,
+    # identical to report.leakage_check.hits.
     leakage_failures = [
-        f"leakage hit in {h.file}:{h.line} (case {h.case_id}): {h.fragment}"
-        for h in leakage.hits[:5]
+        f"leakage hit in {h.file}:{h.line} (case {h.case_id}): {h.fragment}" for h in leakage.hits
     ]
-    if len(leakage.hits) > 5:
-        leakage_failures.append(f"... and {len(leakage.hits) - 5} more leakage hits")
 
     per_page: list[PageScore] = []
-    total_input_tokens = 0
-    total_output_tokens = 0
-    for case in dataset.cases:
-        score, telemetry = run_case(
+    for case, frozen in zip(dataset.cases, frozen_cases, strict=True):
+        score = score_case(
             case,
-            strategy=strategy,
-            config=effective_config,
+            frozen=frozen,
             leakage_passed=leakage.passed,
             leakage_failures=leakage_failures,
             trace=trace,
         )
         per_page.append(score)
-        total_input_tokens += telemetry.input_tokens
-        total_output_tokens += telemetry.output_tokens
 
     report = build_report(
         dataset_dir=str(dataset.root),

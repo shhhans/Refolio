@@ -8,15 +8,20 @@ Slice #2 delivers the working judge layer: external dataset specification
 (:mod:`refolio.eval.report`) and the staged-verification archive importer
 (:mod:`refolio.eval.import_archive`).
 
+The slice #1 skeleton types in :mod:`refolio.eval.base` (``EvalCase`` /
+``EvalResult`` / ``Scorer``) are intentionally NOT re-exported here: the
+materialized :class:`refolio.eval.dataset.EvalCase` is the one true eval
+case type and must never be shadowed by the deprecated placeholder.
+
 Dependency direction: ``refolio.eval`` may import ``refolio.core`` and
 ``refolio.strategy``; nothing inside ``refolio.core`` or ``refolio.strategy``
 may import ``refolio.eval`` (one-way boundary, enforced by test).
 """
 
-from refolio.eval.base import EvalCase, EvalResult, Scorer
 from refolio.eval.dataset import (
     DatasetManifest,
     DatasetSplit,
+    EvalCase,
     EvalCaseSpec,
     EvalDataset,
     load_dataset,
@@ -39,14 +44,12 @@ __all__ = [
     "EvalDataset",
     "EvalError",
     "EvalReport",
-    "EvalResult",
     "EvalRunError",
     "EvalRunTrace",
     "LeakageHit",
     "LeakageReport",
     "PageScore",
     "RunComparison",
-    "Scorer",
     "compare_runs",
     "load_dataset",
     "run_evaluation",

@@ -91,6 +91,16 @@ def test_gold_page_ir_reflects_reference_structure(tmp_path: Path) -> None:
     # the split parser texts are merged in gold
     paragraphs = [b for b in gold.blocks if b.kind == "paragraph"]
     assert any("Orange juice with ice cubes" in b.payload.text for b in paragraphs)
+    # list ordered/marker flags are restored from the source Docling nodes
+    from refolio.core.page_ir import ListPayload
+
+    lists = [b for b in gold.blocks if b.kind == "list"]
+    assert len(lists) == 1
+    list_payload = lists[0].payload
+    assert isinstance(list_payload, ListPayload)
+    assert list_payload.ordered is True
+    assert [item.marker for item in list_payload.items] == ["1.", "2."]
+    assert all(item.ordered for item in list_payload.items)
     # picture-internal markers are omitted from the reader-visible view
     assert case.spec.notes
     assert "marker" in case.spec.notes

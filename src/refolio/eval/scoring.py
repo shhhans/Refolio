@@ -23,11 +23,15 @@ Quality dimensions (each in ``[0, 1]``; ``None`` = not applicable):
                            list/table/image), list fidelity (items, levels,
                            ordered flags, markers) and caption binding.
 - ``table_structure_score``only for pages with tables; ``None`` when gold
-                           and candidate both have none. Missing/hallucinated
+                           and candidate both have none. Combines grid-shape
+                           ``(rows, cols)`` agreement, cell geometry
+                           ``(row, col, row_span, col_span)`` and
+                           position-aligned cell text. Missing/hallucinated
                            tables score 0, never ``None``.
 - ``clean_page_no_harm``   for ``is_clean_page`` cases only: candidate must
-                           leave the page untouched (1.0 = candidate
-                           deep-equals gold); otherwise ``None`` and the
+                           leave the page untouched (1.0 = reader-visible
+                           view fully identical to gold; 0.0 on any
+                           modification); otherwise ``None`` and the
                            dimension drops out of the aggregate.
 
 The aggregate ``quality_score`` is the weighted mean over applicable
@@ -40,7 +44,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -174,8 +178,22 @@ def content_signature(block: IRBlock) -> str:
     return "X:"  # pragma: no cover - exhaustive over the payload union
 
 
-def _counter(values: Iterable[str]) -> Counter[str]:
+def _counter(values: Iterable[Any]) -> Counter[Any]:
+    """Multiset over any hashable items (strings, position tuples, ...)."""
     return Counter(values)
+
+
+def _multiset_f1(gold: Counter[Any], cand: Counter[Any]) -> float:
+    """Precision/recall F1 between two multisets of hashable keys.
+
+    Shared preprocessing for every multiset-comparison component
+    (boundary F1, table geometry and position-aligned cell text).
+    """
+    keys = set(gold) | set(cand)
+    tp = sum(min(gold[k], cand[k]) for k in keys)
+    fn = sum(max(0, gold[k] - cand[k]) for k in keys)
+    fp = sum(max(0, cand[k] - gold[k]) for k in keys)
+    return _f1(tp, fp, fn)
 
 
 def _lcs_length(a: list[str], b: list[str]) -> int:
@@ -230,23 +248,13 @@ def body_furniture_f1(gold: PageIR, candidate: PageIR) -> float:
     layer counts as both a false negative (gold layer) and a false positive
     (candidate layer).
     """
-    gold_body: Counter[str] = Counter()
-    gold_furn: Counter[str] = Counter()
-    cand_body: Counter[str] = Counter()
-    cand_furn: Counter[str] = Counter()
+    gold_keys: Counter[tuple[str, str]] = Counter()
+    cand_keys: Counter[tuple[str, str]] = Counter()
     for block in gold.blocks:
-        (gold_furn if block.is_furniture else gold_body)[content_signature(block)] += 1
+        gold_keys["furn" if block.is_furniture else "body", content_signature(block)] += 1
     for block in candidate.blocks:
-        (cand_furn if block.is_furniture else cand_body)[content_signature(block)] += 1
-    signatures = set(gold_body) | set(gold_furn) | set(cand_body) | set(cand_furn)
-    tp = fp = fn = 0
-    for signature in signatures:
-        gb, gf = gold_body.get(signature, 0), gold_furn.get(signature, 0)
-        cb, cf = cand_body.get(signature, 0), cand_furn.get(signature, 0)
-        tp += min(gb, cb) + min(gf, cf)
-        fn += max(0, gb - cb) + max(0, gf - cf)
-        fp += max(0, cb - gb) + max(0, cf - gf)
-    return _f1(tp, fp, fn)
+        cand_keys["furn" if block.is_furniture else "body", content_signature(block)] += 1
+    return _multiset_f1(gold_keys, cand_keys)
 
 
 def reading_order_score(gold: PageIR, candidate: PageIR) -> float:
@@ -265,11 +273,7 @@ def _boundary_f1(gold: PageIR, candidate: PageIR) -> float:
     """Split/merge alignment F1 over body blocks (kind-agnostic)."""
     gold_cnt = _counter(content_signature(b) for b in gold.body_blocks())
     cand_cnt = _counter(content_signature(b) for b in candidate.body_blocks())
-    signatures = set(gold_cnt) | set(cand_cnt)
-    tp = sum(min(gold_cnt[s], cand_cnt[s]) for s in signatures)
-    fn = sum(max(0, gold_cnt[s] - cand_cnt[s]) for s in signatures)
-    fp = sum(max(0, cand_cnt[s] - gold_cnt[s]) for s in signatures)
-    return _f1(tp, fp, fn)
+    return _multiset_f1(gold_cnt, cand_cnt)
 
 
 def _role_accuracy(gold: PageIR, candidate: PageIR) -> float | None:
@@ -397,35 +401,82 @@ def block_structure_score(gold: PageIR, candidate: PageIR) -> float:
     return sum(BLOCK_STRUCTURE_WEIGHTS[k] * v for k, v in components.items()) / total_weight
 
 
-def _table_cells(block: IRBlock) -> list[str]:
+#: Sub-weights of the per-table grid score: grid dimensions, cell geometry
+#: (position + spans) and position-aligned cell text.
+TABLE_SCORE_WEIGHTS: dict[str, float] = {
+    "dims": 0.25,
+    "geometry": 0.35,
+    "position_text": 0.40,
+}
+
+
+def _table_payload(block: IRBlock) -> TablePayload | None:
     payload = block.payload
-    if not isinstance(payload, TablePayload):
-        return []
-    return [_norm(cell.text) for cell in payload.cells]
+    return payload if isinstance(payload, TablePayload) else None
+
+
+def _dims_score(gold: TablePayload, cand: TablePayload) -> float:
+    """Fractional grid-shape agreement: rows x cols, each axis smoothed."""
+    row_ratio = (
+        min(gold.rows, cand.rows) / max(gold.rows, cand.rows) if max(gold.rows, cand.rows) else 1.0
+    )
+    col_ratio = (
+        min(gold.cols, cand.cols) / max(gold.cols, cand.cols) if max(gold.cols, cand.cols) else 1.0
+    )
+    return row_ratio * col_ratio
+
+
+def _table_geometry_keys(payload: TablePayload) -> Counter[tuple[int, int, int, int]]:
+    """Multiset of cell geometry keys ``(row, col, row_span, col_span)``."""
+    return Counter((cell.row, cell.col, cell.row_span, cell.col_span) for cell in payload.cells)
+
+
+def _table_text_keys(payload: TablePayload) -> Counter[tuple[int, int, str]]:
+    """Multiset of position-aligned cell text keys ``(row, col, text)``."""
+    return Counter((cell.row, cell.col, _norm(cell.text)) for cell in payload.cells)
+
+
+def _table_pair_score(gold_block: IRBlock, cand_block: IRBlock) -> float:
+    """Similarity of one gold/candidate table pair in ``[0, 1]``.
+
+    Combines three deterministic components (weights documented in
+    :data:`TABLE_SCORE_WEIGHTS`):
+
+    - ``dims``          fractional ``(rows, cols)`` agreement — a 2x2 grid
+      flattened to 1x4 loses most of its shape score;
+    - ``geometry``      multiset F1 over ``(row, col, row_span, col_span)``
+      keys — swapped or re-spanned cells lose their positions;
+    - ``position_text`` multiset F1 over ``(row, col, text)`` keys — cell
+      contents must sit at the same grid position.
+    """
+    gold_payload = _table_payload(gold_block)
+    cand_payload = _table_payload(cand_block)
+    if gold_payload is None or cand_payload is None:
+        return 0.0
+    components = {
+        "dims": _dims_score(gold_payload, cand_payload),
+        "geometry": _multiset_f1(
+            _table_geometry_keys(gold_payload), _table_geometry_keys(cand_payload)
+        ),
+        "position_text": _multiset_f1(
+            _table_text_keys(gold_payload), _table_text_keys(cand_payload)
+        ),
+    }
+    return sum(TABLE_SCORE_WEIGHTS[k] * v for k, v in components.items())
 
 
 def table_structure_score(gold: PageIR, candidate: PageIR) -> float | None:
-    """Table grid/content match; ``None`` when no page has any table.
+    """Table grid-structure/content match; ``None`` when no page has a table.
 
-    Score = sum(best-similarity of each gold table) / max(#gold, #candidate):
-    missing or hallucinated tables lower the score instead of becoming
-    ``None``.
+    Score = sum(best pair score of each gold table) / max(#gold, #candidate):
+    missing or hallucinated tables score 0 (never ``None``); identical grids
+    score 1. Grid shape ``(rows, cols)``, cell geometry ``(row, col,
+    row_span, col_span)`` and position-aligned cell text all contribute.
     """
     gold_tables = [b for b in gold.body_blocks() if b.kind == "table"]
     cand_tables = [b for b in candidate.body_blocks() if b.kind == "table"]
     if not gold_tables and not cand_tables:
         return None
-
-    def similarity(g: IRBlock, c: IRBlock) -> float:
-        gc, cc = (
-            _counter(t for t in _table_cells(g) if t),
-            _counter(t for t in _table_cells(c) if t),
-        )
-        keys = set(gc) | set(cc)
-        tp = sum(min(gc[k], cc[k]) for k in keys)
-        fn = sum(max(0, gc[k] - cc[k]) for k in keys)
-        fp = sum(max(0, cc[k] - gc[k]) for k in keys)
-        return _f1(tp, fp, fn)
 
     total = 0.0
     used: set[int] = set()
@@ -435,7 +486,7 @@ def table_structure_score(gold: PageIR, candidate: PageIR) -> float | None:
         for index, cand_block in enumerate(cand_tables):
             if index in used:
                 continue
-            score = similarity(gold_block, cand_block)
+            score = _table_pair_score(gold_block, cand_block)
             if score > best:
                 best = score
                 best_index = index
@@ -445,21 +496,33 @@ def table_structure_score(gold: PageIR, candidate: PageIR) -> float | None:
     return total / max(len(gold_tables), len(cand_tables))
 
 
-def clean_page_no_harm(gold: PageIR, candidate: PageIR, *, is_clean_page: bool) -> float | None:
-    """Zero-harm check for clean pages; ``None`` for defect pages.
+def _reader_visible_view(page: PageIR) -> list[tuple[str, dict[str, Any], str | None]]:
+    """Reader-visible projection of a PageIR, in block order.
 
-    1.0 when the candidate PageIR deep-equals the gold (= untouched source);
-    otherwise the mean of the structural primitives.
+    One tuple per block: ``(kind, payload, caption_of)``. Metadata a repair
+    strategy must not be able to game (block ids, reading-order indices,
+    provenance, raw anchors) is excluded — the projection captures exactly
+    what a reader sees: content, structure and tables.
+    """
+    return [
+        (block.kind, block.payload.model_dump(mode="json"), block.caption_of)
+        for block in page.blocks
+    ]
+
+
+def clean_page_no_harm(gold: PageIR, candidate: PageIR, *, is_clean_page: bool) -> float | None:
+    """Strict zero-harm check for clean pages; ``None`` for defect pages.
+
+    Clean pages must be left untouched: 1.0 when the candidate's
+    reader-visible view (content, structure, tables) is fully identical to
+    gold, 0.0 on *any* modification — partial damage never earns partial
+    credit on a page that should not have been edited at all.
     """
     if not is_clean_page:
         return None
-    if gold == candidate:
+    if _reader_visible_view(gold) == _reader_visible_view(candidate):
         return 1.0
-    return (
-        body_furniture_f1(gold, candidate)
-        + reading_order_score(gold, candidate)
-        + _boundary_f1(gold, candidate)
-    ) / 3.0
+    return 0.0
 
 
 def structure_diff_summary(gold: PageIR, candidate: PageIR) -> str:

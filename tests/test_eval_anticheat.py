@@ -32,7 +32,7 @@ from refolio.core.run_config import RunConfig, StrategySpec
 from refolio.eval.dataset import EvalDataset, load_dataset
 from refolio.eval.runner import EvalRunTrace, run_case, run_evaluation
 from refolio.strategy.base import StrategyContext
-from tests.eval_fixtures import make_eval_dataset
+from tests.eval_fixtures import make_eval_dataset, make_source_document
 
 
 class _IOSpy:
@@ -202,6 +202,61 @@ def test_run_case_spy_open_tracking(tmp_path: Path) -> None:
     assert not any("gold" in p for p in strategy.window_opens)
     assert strategy_index < freeze_index < gold_index
     assert score.hard_gate_passed
+
+
+def test_gold_never_opened_before_all_strategies_complete(tmp_path: Path) -> None:
+    """Whole-chain contract: across run_evaluation, no gold.page_ir.json byte
+    is read before every strategy call has finished and all candidates are
+    frozen — probed from inside the strategy at call time, and from the
+    trace ordering afterwards."""
+    from refolio.core.docling_codec import decode_page as _decode
+    from refolio.eval.dataset import EvalCaseSpec, write_dataset
+    from tests.eval_fixtures import _defect_gold_page_ir
+
+    source = make_source_document()
+    cases = [
+        (
+            EvalCaseSpec(case_id="case-a", source_sha256="", notes=""),
+            source,
+            _defect_gold_page_ir(),
+        ),
+        (
+            EvalCaseSpec(case_id="case-b", source_sha256="", notes=""),
+            source,
+            _decode(source),
+        ),
+    ]
+    root = write_dataset(tmp_path / "ds2", split="bootstrap", cases=cases)
+    dataset = load_dataset(root)
+
+    spy = _IOSpy()
+    probe_calls = 0
+    gold_seen_at_call: list[bool] = []
+
+    class ProbeStrategy:
+        name = "probe"
+
+        def propose_patches(self, context: StrategyContext) -> Sequence[Patch]:
+            nonlocal probe_calls
+            probe_calls += 1
+            # every file opened before this strategy call is visible in the
+            # spy record — none of them may be a gold file (match the exact
+            # filename: the tmp dir name itself contains the test name).
+            gold_seen_at_call.append(any("gold.page_ir.json" in p for p in spy.opened))
+            return []
+
+    with spy:
+        report, trace = run_evaluation(dataset, strategy=ProbeStrategy())
+
+    assert probe_calls == 2
+    assert gold_seen_at_call == [False, False]
+    # the leakage scan also runs only after all candidates are frozen
+    frozen_events = [i for i, e in enumerate(trace.events) if e.endswith(":candidate_frozen")]
+    scan_start = trace.events.index("leakage:scan_start")
+    assert all(i < scan_start for i in frozen_events)
+    assert trace.gold_reads_after_freeze("case-a")
+    assert trace.gold_reads_after_freeze("case-b")
+    assert report.leakage_check.passed
 
 
 def test_candidate_is_frozen_deep_copy(tmp_path: Path) -> None:

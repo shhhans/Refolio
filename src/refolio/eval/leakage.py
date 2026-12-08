@@ -42,8 +42,9 @@ LEAKAGE_MIN_LITERAL_LEN = 16
 _HAS_LETTER = re.compile(r"[A-Za-z]")
 
 #: Generic Docling/schema tokens that may legitimately appear in code and
-#: must never be treated as dataset text. Every entry is ≤ 16 chars today;
-#: the set exists so the rule stays explicit if the schema grows.
+#: must never be treated as dataset text. Most entries are short (< 16
+#: chars, so the length filter would drop them anyway); the longer ones
+#: (``docling-document.json``, 21 chars) need this explicit ignore set.
 SCHEMA_IGNORED_LITERALS = frozenset(
     {
         "schema_name",

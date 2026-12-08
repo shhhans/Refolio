@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from refolio.eval.dataset import load_dataset
+from refolio.eval.errors import EvalRunError
 from refolio.eval.leakage import LeakageReport
 from refolio.eval.report import (
     BudgetConstraint,
@@ -234,5 +235,5 @@ def test_run_evaluation_clean_page_zero_harm(tmp_path: Path) -> None:
 def test_run_evaluation_unknown_strategy(tmp_path: Path) -> None:
     root = make_eval_dataset(tmp_path)
     dataset = load_dataset(root)
-    with pytest.raises(KeyError, match="unknown strategy"):
+    with pytest.raises(EvalRunError, match="unknown strategy"):
         run_evaluation(dataset, strategy_name="llm-magic")

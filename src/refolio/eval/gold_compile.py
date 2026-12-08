@@ -26,6 +26,9 @@ The compiler deterministically maps reference nodes onto reader-visible
 - ``text``                        → paragraph block;
 - ``list`` (+ nested ``list``)    → one list block; ``list_item`` children
   flatten into it, nested lists deepen ``item.level`` by one per nesting;
+  ``ordered`` / ``marker`` are restored from the backing source Docling
+  nodes (codec semantics: ``enumerated`` / ``marker`` fields), falling back
+  to ``False`` / ``None`` when the item cannot be resolved;
 - ``picture`` / ``chart``         → image block (URI/mimetype resolved from
   the backing source ``#/pictures/N`` node when present);
 - ``caption``                     → paragraph block with ``caption_of``
@@ -267,6 +270,17 @@ class _GoldBuilder:
         )
         self._emit(block, furniture=furniture)
 
+    def _source_item_flags(self, resolved: list[dict[str, Any]]) -> tuple[bool, str | None]:
+        """Restore ``(ordered, marker)`` from the backing source Docling node
+        (same semantics as the codec's ``_list_item``). Unresolvable items
+        fall back to ``(False, None)`` instead of guessing."""
+        if not resolved:
+            return False, None
+        node = resolved[0]["node"]
+        ordered = node.get("enumerated") is True
+        marker = node.get("marker")
+        return ordered, (marker if isinstance(marker, str) else None)
+
     def _emit_list(self, node: dict[str, Any], *, furniture: bool, level: int) -> None:
         items: list[ListItem] = []
         refs: list[str] = []
@@ -313,12 +327,13 @@ class _GoldBuilder:
                             furniture=True,
                         )
                         continue
+                    ordered, marker = self._source_item_flags(child_refs)
                     items.append(
                         ListItem(
                             text=str(child.get("text") or ""),
                             level=level,
-                            marker=None,
-                            ordered=False,
+                            marker=marker,
+                            ordered=ordered,
                             item_ref=child_refs[0]["ref"],
                         )
                     )
@@ -339,12 +354,13 @@ class _GoldBuilder:
                         nested_refs = self._resolved_items(nested.get("source_refs"))
                         if nested_refs:
                             refs.append(nested_refs[0]["ref"])
+                        ordered, marker = self._source_item_flags(nested_refs)
                         items.append(
                             ListItem(
                                 text=str(nested.get("text") or ""),
                                 level=level + 1,
-                                marker=None,
-                                ordered=False,
+                                marker=marker,
+                                ordered=ordered,
                                 item_ref=nested_refs[0]["ref"] if nested_refs else None,
                             )
                         )
@@ -354,7 +370,14 @@ class _GoldBuilder:
         block = IRBlock(
             id=self._allocate_id(first_ref),
             kind="list",
-            payload=ListPayload(items=items, ordered=False, item_refs=refs, group_anchored=False),
+            payload=ListPayload(
+                items=items,
+                # block-level ordered flag follows the first item (the codec
+                # derives it the same way from the shared pendingList).
+                ordered=items[0].ordered if items else False,
+                item_refs=refs,
+                group_anchored=False,
+            ),
             provenance=self._provenance(
                 [{"node": self.source.nodes[r]} for r in refs if r in self.source.nodes]
             ),

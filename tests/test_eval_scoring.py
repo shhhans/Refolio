@@ -283,6 +283,59 @@ def test_table_structure_perfect_match() -> None:
     assert table_structure_score(gold, cand) == 1.0
 
 
+def test_table_structure_flattened_grid_scores_low() -> None:
+    """A 2x2 grid flattened to 1x4 destroys the grid shape: far below 1.0."""
+    cells = [(0, 0, "Region"), (0, 1, "Output"), (1, 0, "EMEA"), (1, 1, "42%")]
+    gold = _page(_table(cells, 2, 2))
+    flattened = [(0, 0, "Region"), (0, 1, "Output"), (0, 2, "EMEA"), (0, 3, "42%")]
+    cand = _page(_table(flattened, 1, 4))
+    score = table_structure_score(gold, cand)
+    assert score is not None
+    assert score < 0.6
+
+
+def test_table_structure_cell_positions_not_just_multiset() -> None:
+    """Identical cell-text multiset at different positions: well below 1.0."""
+    gold_cells = [(0, 0, "Region"), (0, 1, "Output"), (1, 0, "EMEA"), (1, 1, "42%")]
+    gold = _page(_table(gold_cells, 2, 2))
+    moved = [(0, 0, "42%"), (0, 1, "EMEA"), (1, 0, "Output"), (1, 1, "Region")]
+    cand = _page(_table(moved, 2, 2))
+    score = table_structure_score(gold, cand)
+    assert score is not None
+    assert score < 0.8
+
+
+def test_table_structure_single_swap_scores_lower() -> None:
+    gold_cells = [(0, 0, "Region"), (0, 1, "Output"), (1, 0, "EMEA"), (1, 1, "42%")]
+    gold = _page(_table(gold_cells, 2, 2))
+    swapped = [(0, 0, "Region"), (0, 1, "EMEA"), (1, 0, "Output"), (1, 1, "42%")]
+    cand = _page(_table(swapped, 2, 2))
+    score = table_structure_score(gold, cand)
+    assert score is not None
+    assert score < 1.0
+
+
+def test_table_structure_span_change_lowers_score() -> None:
+    gold_cells = [(0, 0, "Region"), (0, 1, "Output"), (1, 0, "EMEA"), (1, 1, "42%")]
+    gold = _page(_table(gold_cells, 2, 2))
+    spanned = [
+        TableCell(text="Region", row=0, col=0, row_span=2),
+        TableCell(text="Output", row=0, col=1),
+        TableCell(text="EMEA", row=1, col=0),
+        TableCell(text="42%", row=1, col=1),
+    ]
+    cand = _page(
+        IRBlock(
+            id="tb",
+            kind="table",
+            payload=TablePayload(rows=2, cols=2, cells=spanned),
+        )
+    )
+    score = table_structure_score(gold, cand)
+    assert score is not None
+    assert score < 1.0
+
+
 def test_table_structure_hallucinated_table() -> None:
     """Gold has no table but the candidate invents one: explicit 0, not None."""
     gold = _page(_para("text only"))
@@ -307,6 +360,17 @@ def test_table_structure_partial_cell_match() -> None:
     assert 0.0 < score < 1.0
 
 
+def test_table_structure_two_tables_one_missing() -> None:
+    """Two gold tables, one candidate table: the missing one scores 0."""
+    t1 = _table([(0, 0, "A")], 1, 1, block_id="t1")
+    t2 = _table([(0, 0, "B")], 1, 1, block_id="t2")
+    gold = _page(t1, t2)
+    cand = _page(_table([(0, 0, "A")], 1, 1, block_id="t1"))
+    score = table_structure_score(gold, cand)
+    assert score is not None
+    assert score == pytest.approx(0.5, abs=1e-9)
+
+
 # ----------------------------------------------------------------------
 # clean_page_no_harm
 # ----------------------------------------------------------------------
@@ -325,12 +389,36 @@ def test_clean_page_no_harm_none_for_defect_pages() -> None:
     assert clean_page_no_harm(gold, _page(_para("x")), is_clean_page=False) is None
 
 
-def test_clean_page_no_harm_degradation() -> None:
+def test_clean_page_no_harm_any_modification_is_zero() -> None:
+    """Strict zero-harm: changing a single word on a clean page scores 0.0."""
+    gold = _page(_heading("T"), _para("Operations stabilized"), _furniture("Page 1"))
+    cand = _page(_heading("T"), _para("Operations stabilised"), _furniture("Page 1"))
+    assert clean_page_no_harm(gold, cand, is_clean_page=True) == 0.0
+
+
+def test_clean_page_no_harm_block_removal_is_zero() -> None:
     gold = _page(_heading("T"), _para("B"))
     cand = _page(_heading("T"))
-    score = clean_page_no_harm(gold, cand, is_clean_page=True)
-    assert score is not None
-    assert 0.0 < score < 1.0
+    assert clean_page_no_harm(gold, cand, is_clean_page=True) == 0.0
+
+
+def test_clean_page_no_harm_reorder_is_zero() -> None:
+    gold = _page(_para("first"), _para("second"))
+    cand = _page(_para("second"), _para("first"))
+    assert clean_page_no_harm(gold, cand, is_clean_page=True) == 0.0
+
+
+def test_clean_page_no_harm_ignores_non_reader_visible_metadata() -> None:
+    """The reader-visible projection excludes ids/provenance/order indices:
+    differing metadata with identical content is not zero-harm damage."""
+    gold = _page(_para("same text"))
+    cand_block = IRBlock(
+        id="different-id",
+        kind="paragraph",
+        payload=ParagraphPayload(text="same text"),
+        provenance=_prov(),
+    )
+    assert clean_page_no_harm(gold, _page(cand_block), is_clean_page=True) == 1.0
 
 
 # ----------------------------------------------------------------------

@@ -87,7 +87,7 @@ D:/Environments/uv/uv.exe pip install \
 PY=D:/Environments/Miniforge/envs/refolio/python.exe
 $PY -m ruff check .          # lint（含 I/N/UP/B/SIM 等）
 $PY -m mypy src tests        # strict 类型检查（tests 有显式放宽段）
-$PY -m pytest -v             # 230+ tests：编解码/契约/Patch/事务/不变量/边界/服务/评测
+$PY -m pytest -v             # 240+ tests：编解码/契约/Patch/事务/不变量/边界/服务/评测
 ```
 
 ## CLI smoke

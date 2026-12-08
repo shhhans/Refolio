@@ -87,12 +87,19 @@ def test_source_hash_mismatch(tmp_path: Path) -> None:
         load_dataset(root)
 
 
-def test_invalid_gold_page_ir(tmp_path: Path) -> None:
+def test_invalid_gold_page_ir_detected_at_judge_load(tmp_path: Path) -> None:
+    """Gold content is never validated (or read) at dataset-load time — the
+    invalid payload surfaces only when the judge loads it after freeze."""
     root = make_eval_dataset(tmp_path)
     gold_path = root / "cases" / "case-1" / "gold.page_ir.json"
     gold_path.write_text('{"blocks": [{"id": "b1", "kind": "bogus"}]}', encoding="utf-8")
-    with pytest.raises(DatasetError, match="gold"):
-        load_dataset(root)
+    # loading the dataset does NOT read gold: it succeeds
+    dataset = load_dataset(root)
+    case = dataset.case("case-1")
+    assert case is not None
+    # the judge's gold load raises with an explicit, case-scoped message
+    with pytest.raises(DatasetError, match=r"gold is not a valid PageIR"):
+        case.load_gold_page_ir()
 
 
 def test_duplicate_case_ids(tmp_path: Path) -> None:

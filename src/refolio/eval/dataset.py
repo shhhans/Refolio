@@ -22,14 +22,17 @@ Layout (outside Git, passed via ``--dataset-dir``)::
 
 Integrity contract enforced by :func:`load_dataset`:
 
-- every manifest entry has a case directory with a decodable source document
-  and a valid gold ``PageIR``;
+- every manifest entry has a case directory containing a source document and
+  a gold ``PageIR`` file (existence only — the file is **not** opened);
 - ``source_sha256`` matches the bytes of ``source.docling.json`` on disk;
 - ``total_cases`` / ``clean_pages`` agree with the entries.
 
-The loader is the *only* component that reads gold files, and callers must
-observe the anti-cheating sequencing documented in :mod:`refolio.eval.runner`
-(gold is loaded strictly after the candidate is frozen).
+Gold I/O contract (anti-cheating boundary, asserted by unit tests):
+``load_dataset`` never reads ``gold.page_ir.json`` content — neither does
+manifest handling nor source validation. Gold bytes are read exclusively by
+the judge layer (:meth:`EvalCase.load_gold_page_ir`), and only *after* the
+runner has frozen every candidate; see :mod:`refolio.eval.runner` for the
+full sequencing.
 """
 
 from __future__ import annotations
@@ -234,11 +237,12 @@ def load_dataset(root: str | Path) -> EvalDataset:
                 f"case {spec.case_id}: source_sha256 mismatch — "
                 f"{SOURCE_FILENAME} does not match the manifest hash"
             )
-        # Structural validation: the source must be a decodable single-page
-        # DoclingDocument and the gold a valid PageIR (parsed, not trusted).
+        # Structural validation of the *source* only: it must decode as a
+        # single-page DoclingDocument. Gold content is deliberately NOT read
+        # here — the judge loads gold strictly after candidates are frozen
+        # (anti-cheating boundary, asserted by test_eval_anticheat).
         try:
             case.load_source_document()
-            case.load_gold_page_ir()
         except DatasetError:
             raise
         cases.append(case)
