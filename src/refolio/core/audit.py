@@ -21,7 +21,14 @@ ConflictKind = Literal["invalid_target", "invalid_payload", "state_conflict", "i
 
 
 class ModelTelemetry(BaseModel):
-    """Accumulated model-call telemetry for a run."""
+    """Accumulated model-call telemetry for a run.
+
+    ``strategy_notes`` is the strategies' writable audit channel: conflict
+    resolutions, degraded parses and other strategy-level decisions are
+    appended here and flow verbatim into the run's ``AuditRecord`` (the
+    audit record embeds the telemetry accumulator). Notes never contain
+    credentials — strategies must only record ids, reasons and counts.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -30,6 +37,7 @@ class ModelTelemetry(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     latency_ms: float = 0.0
+    strategy_notes: list[str] = Field(default_factory=list)
 
     def record_request(
         self,
@@ -54,6 +62,7 @@ class ModelTelemetry(BaseModel):
         self.output_tokens += other.output_tokens
         self.total_tokens += other.total_tokens
         self.latency_ms += other.latency_ms
+        self.strategy_notes.extend(other.strategy_notes)
 
 
 class PatchOutcome(BaseModel):

@@ -16,6 +16,7 @@ from refolio.core.hashing import sha256_of_json
 from refolio.core.run_config import RunConfig
 from refolio.core.transaction import ApplyMode, TransactionResult, apply_patches
 from refolio.strategy.base import RepairStrategy, StrategyContext
+from refolio.strategy.registry import create_strategy
 
 
 @dataclass(frozen=True)
@@ -31,18 +32,26 @@ class RepairRunResult:
 def run_repair(
     source_doc: dict[str, Any],
     *,
-    strategy: RepairStrategy,
+    strategy: RepairStrategy | None = None,
+    strategy_name: str | None = None,
     config: RunConfig,
     run_id: str | None = None,
     mode: ApplyMode = "all-or-nothing",
 ) -> RepairRunResult:
     """Run one strategy over ``source_doc`` under ``config``.
 
-    The strategy sees only the PageIR view; its patches are applied by the
-    atomic core transaction and validated by the hard invariants. The audit
-    record carries input/output hashes, applied/rejected patches, the
-    invariant report and the telemetry the strategy accumulated.
+    The strategy is either injected directly or loaded by name from the
+    strategy registry (``strategy_name``; the same names the eval CLI
+    accepts). The strategy sees only the PageIR view; its patches are
+    applied by the atomic core transaction and validated by the hard
+    invariants. The audit record carries input/output hashes,
+    applied/rejected patches, the invariant report and the telemetry the
+    strategy accumulated.
     """
+    if strategy is None:
+        if strategy_name is None:
+            raise ValueError("run_repair requires a strategy or a registered strategy_name")
+        strategy = create_strategy(strategy_name)
     telemetry = ModelTelemetry()
     page_ir = decode_page(source_doc)
     context = StrategyContext(page_ir=page_ir, run_config=config, telemetry=telemetry)

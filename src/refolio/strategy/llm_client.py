@@ -1,0 +1,254 @@
+"""Generic OpenAI-compatible chat-completions client (standard library only).
+
+Design points:
+
+- **No third-party SDK**: requests go through :func:`urllib.request` with an
+  explicit timeout; the only externally visible seam is the module-level
+  :func:`_http_post_json` function (unit tests patch it — no test ever
+  touches the network).
+- **Credential hygiene**: API keys are read exclusively from environment
+  variables (never from ``strategy_params`` values, config files or code);
+  keys are sent only in the ``Authorization`` header, never logged, and
+  every message destined for telemetry/audit notes passes through
+  :func:`sanitize`, which redacts every configured secret value.
+- **Provider resolution order** (first match wins):
+  1. explicit ``strategy_params`` override (``base_url`` + ``model``, with
+     the key read from the env var named by ``api_key_env``);
+  2. ``REFOLIO_VLM_BASE_URL`` / ``REFOLIO_VLM_MODEL`` / ``REFOLIO_VLM_API_KEY``;
+  3. ``MINIMAX_API_KEY``  -> ``https://api.minimax.cn/v1/chat/completions``;
+  4. ``GEMINI_API_KEY``   ->
+     ``https://generativelanguage.googleapis.com/v1beta/openai/chat/completions``.
+  ``strategy_params`` may also pin a fallback ``provider`` ("minimax" /
+  "gemini") and override the default ``model``.
+- A failed request is *counted*: the caller records ``model_requests`` and
+  latency even when no response arrives, and zero tokens (there is no
+  usage payload to read).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+#: Fallback endpoints (standard OpenAI-compatible ``/chat/completions``).
+MINIMAX_BASE_URL = "https://api.minimax.cn/v1/chat/completions"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+#: Conservative default models for the fallback providers (overridable via
+#: the ``model`` strategy param). MiniMax-M2.5 verified live against
+#: ``api.minimax.cn`` (2026-12); older names were retired by the provider.
+MINIMAX_DEFAULT_MODEL = "MiniMax-M2.5"
+GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+
+DEFAULT_TIMEOUT_S = 120.0
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+#: Environment variable holding the API key for explicit-base_url overrides.
+EXPLICIT_API_KEY_ENV = "REFOLIO_VLM_API_KEY"
+
+_FALLBACK_PROVIDERS: tuple[tuple[str, str, str, str], ...] = (
+    # (provider name, api-key env var, base url, default model)
+    ("minimax", "MINIMAX_API_KEY", MINIMAX_BASE_URL, MINIMAX_DEFAULT_MODEL),
+    ("gemini", "GEMINI_API_KEY", GEMINI_BASE_URL, GEMINI_DEFAULT_MODEL),
+)
+
+
+@dataclass(frozen=True)
+class ResolvedProvider:
+    """Everything needed to issue one chat-completions request."""
+
+    provider: str
+    base_url: str
+    model: str
+    api_key: str
+
+    def auth_headers(self) -> dict[str, str]:
+        """Authorization headers (the only place the key is ever used)."""
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+
+@dataclass
+class ChatResponse:
+    """Outcome of one chat-completions call (success or sanitized failure)."""
+
+    content: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    latency_ms: float = 0.0
+    #: ``None`` on success; otherwise a sanitized failure reason (secrets
+    #: redacted, no headers, no key material).
+    error: str | None = None
+
+
+def resolve_provider(params: Mapping[str, Any]) -> ResolvedProvider | None:
+    """Resolve the OpenAI-compatible endpoint from env vars and params.
+
+    Returns ``None`` (with no key material anywhere in the reason) when no
+    provider is configured; the caller records a strategy note and degrades
+    to an empty patch list.
+    """
+    base_url = params.get("base_url")
+    if isinstance(base_url, str) and base_url.strip():
+        key_env = params.get("api_key_env")
+        key_env = key_env if isinstance(key_env, str) and key_env.strip() else EXPLICIT_API_KEY_ENV
+        model = params.get("model")
+        api_key = os.environ.get(key_env, "")
+        if not isinstance(model, str) or not model.strip():
+            return None
+        if not api_key:
+            return None
+        return ResolvedProvider(
+            provider="explicit", base_url=base_url.strip(), model=model.strip(), api_key=api_key
+        )
+
+    provider_param = params.get("provider")
+    providers = _FALLBACK_PROVIDERS
+    if isinstance(provider_param, str) and provider_param.strip().lower() in {
+        name for name, _env, _url, _model in _FALLBACK_PROVIDERS
+    }:
+        wanted = provider_param.strip().lower()
+        providers = tuple(p for p in _FALLBACK_PROVIDERS if p[0] == wanted)
+
+    model_override = params.get("model")
+    model_override = model_override.strip() if isinstance(model_override, str) else ""
+
+    # explicit REFOLIO_VLM_* configuration first, then the fallback providers
+    vlm_url = os.environ.get("REFOLIO_VLM_BASE_URL", "")
+    vlm_model = os.environ.get("REFOLIO_VLM_MODEL", "")
+    vlm_key = os.environ.get("REFOLIO_VLM_API_KEY", "")
+    if vlm_url and vlm_model and vlm_key and not provider_param:
+        return ResolvedProvider(
+            provider="refolio_vlm",
+            base_url=vlm_url,
+            model=model_override or vlm_model,
+            api_key=vlm_key,
+        )
+    for name, key_env, url, default_model in providers:
+        api_key = os.environ.get(key_env, "")
+        if api_key:
+            return ResolvedProvider(
+                provider=name, base_url=url, model=model_override or default_model, api_key=api_key
+            )
+    return None
+
+
+def sanitize(text: str, secrets: Mapping[str, str] | tuple[str, ...] | list[str]) -> str:
+    """Redact every known secret value from ``text`` (audit/log hygiene)."""
+    if isinstance(secrets, Mapping):
+        values = [v for v in secrets.values() if v]
+    else:
+        values = [v for v in secrets if v]
+    sanitized = text
+    for value in values:
+        sanitized = sanitized.replace(value, "***")
+    return sanitized
+
+
+def _http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: Mapping[str, str],
+    timeout: float,
+) -> dict[str, Any]:
+    """One blocking JSON POST (the single network seam; patched in tests)."""
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers=dict(headers), method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read()
+    parsed = json.loads(body.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("chat-completions response is not a JSON object")
+    return parsed
+
+
+def chat_completion(
+    provider: ResolvedProvider,
+    messages: list[dict[str, Any]],
+    *,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> ChatResponse:
+    """Issue one chat-completions request; never raises.
+
+    Any failure (HTTP error, timeout, malformed payload) becomes
+    ``ChatResponse.error`` holding a *sanitized* reason (secret values
+    redacted, no headers, no key material). A completed request always
+    reports real usage numbers when the response carries them.
+    """
+    started = time.perf_counter()
+    payload: dict[str, Any] = {
+        "model": provider.model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    try:
+        parsed = _http_post_json(
+            provider.base_url, payload, provider.auth_headers(), max(timeout_s, 0.1)
+        )
+    except Exception as exc:  # degraded path must never raise
+        latency = (time.perf_counter() - started) * 1000.0
+        return ChatResponse(
+            latency_ms=latency,
+            error=_failure_reason(exc, (provider.api_key,)),
+        )
+    latency = (time.perf_counter() - started) * 1000.0
+    usage = parsed.get("usage") or {}
+    choices = parsed.get("choices") or []
+    content = ""
+    if choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            content = message.get("content") or ""
+    if not isinstance(content, str):
+        content = ""
+    return ChatResponse(
+        content=content,
+        prompt_tokens=_int_or_zero(usage.get("prompt_tokens")),
+        completion_tokens=_int_or_zero(usage.get("completion_tokens")),
+        total_tokens=_int_or_zero(usage.get("total_tokens")),
+        latency_ms=latency,
+    )
+
+
+def encode_page_image(image_path: str, *, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES) -> str | None:
+    """Read a page render and return a ``data:image/png;base64,...`` URL.
+
+    ``None`` when the file is missing, unreadable or larger than
+    ``max_bytes`` (the caller degrades to the text-only request).
+    """
+    try:
+        with open(image_path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    if not data or len(data) > max_bytes:
+        return None
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def _int_or_zero(value: Any) -> int:
+    return value if isinstance(value, int) and value >= 0 else 0
+
+
+def _failure_reason(exc: Exception, secrets: tuple[str, ...] = ()) -> str:
+    """Sanitized, type-leading failure reason (never raises, never leaks)."""
+    reason = f"{type(exc).__name__}"
+    detail = str(exc)
+    if detail:
+        reason = f"{reason}: {sanitize(detail, secrets)}"
+    if isinstance(exc, urllib.error.HTTPError):
+        reason = f"HTTP {exc.code}: {reason}"
+    return reason[:500]
