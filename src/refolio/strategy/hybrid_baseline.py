@@ -21,7 +21,7 @@ reconciliation so the transaction receives a self-consistent batch.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from refolio.core.patches import Patch
@@ -34,6 +34,7 @@ from refolio.strategy.conflicts import (
     reconcile_furniture_and_reorder,
 )
 from refolio.strategy.llm_baseline import LLMBaselineStrategy
+from refolio.strategy.llm_client import collect_audit_secrets, sanitize
 from refolio.strategy.rule_baseline import RuleBaselineStrategy
 
 STRATEGY_NAME = "hybrid_baseline"
@@ -51,28 +52,44 @@ class HybridBaselineStrategy:
     def propose_patches(self, context: StrategyContext) -> Sequence[Patch]:
         params = context.run_config.strategy.params
         notes = context.telemetry.strategy_notes
-        policy = _policy_of(params, notes)
+        # unified credential collection: conflict/resolution/reconciliation
+        # notes interpolate patch ids, targets and parameter values — every
+        # note is redacted before it reaches the audit
+        secrets = list(collect_audit_secrets(params))
+
+        def audit(note: str) -> str:
+            return sanitize(note, secrets)
+
+        policy = _policy_of(params, notes, audit)
 
         rule_patches = list(self._rule.propose_patches(context))
         llm_patches = list(self._llm.propose_patches(context))
 
         merged, resolutions = merge_with_conflict_resolution(rule_patches, llm_patches, policy)
-        notes.extend(resolutions)
+        notes.extend(audit(note) for note in resolutions)
         merged, reconcile_notes = reconcile_furniture_and_reorder(merged)
-        notes.extend(reconcile_notes)
+        notes.extend(audit(note) for note in reconcile_notes)
         notes.append(
-            f"hybrid_baseline: policy={policy}; rule={len(rule_patches)} llm={len(llm_patches)} "
-            f"-> merged={len(merged)} patches"
+            audit(
+                f"hybrid_baseline: policy={policy}; rule={len(rule_patches)} "
+                f"llm={len(llm_patches)} -> merged={len(merged)} patches"
+            )
         )
         return merged
 
 
-def _policy_of(params: dict[str, Any], notes: list[str]) -> ConflictPolicy:
+def _policy_of(
+    params: dict[str, Any],
+    notes: list[str],
+    audit: Callable[[str], str],
+) -> ConflictPolicy:
     value = params.get("conflict_policy", DEFAULT_CONFLICT_POLICY)
     if value in CONFLICT_POLICIES:
         return cast(ConflictPolicy, value)
     notes.append(
-        f"hybrid_baseline: invalid conflict_policy {value!r}; "
-        f"using default {DEFAULT_CONFLICT_POLICY!r}"
+        audit(
+            f"hybrid_baseline: invalid conflict_policy {value!r}; "
+            f"using default {DEFAULT_CONFLICT_POLICY!r}"
+        )
     )
     return DEFAULT_CONFLICT_POLICY

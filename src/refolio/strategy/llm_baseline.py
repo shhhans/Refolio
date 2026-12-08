@@ -51,6 +51,7 @@ from refolio.strategy.llm_client import (
     DEFAULT_TIMEOUT_S,
     ChatResponse,
     chat_completion,
+    collect_audit_secrets,
     encode_page_image,
     resolve_provider,
     sanitize,
@@ -129,7 +130,12 @@ class LLMBaselineStrategy:
         try:
             return self._propose(context, params, notes)
         except Exception as exc:  # the eval run must never crash on strategy bugs
-            notes.append(f"llm_baseline: unexpected failure: {type(exc).__name__}")
+            notes.append(
+                sanitize(
+                    f"llm_baseline: unexpected failure: {type(exc).__name__}",
+                    collect_audit_secrets(params),
+                )
+            )
             return []
 
     def _propose(
@@ -138,20 +144,27 @@ class LLMBaselineStrategy:
         params: dict[str, Any],
         notes: list[str],
     ) -> list[Patch]:
-        # the effective prompt version is auditable even when the run degrades
-        # before any request (no provider / oversized page)
-        prompt_version = _prompt_version_of(params, notes)
-        context.telemetry.prompt_version = prompt_version
-        provider = resolve_provider(params)
-        if provider is None:
-            notes.append(
-                "llm_baseline: no OpenAI-compatible provider configured; degraded to no-op"
-            )
-            return []
+        # unified credential collection: every value that could leak into the
+        # audit (resolved provider key, known provider env vars, custom
+        # api_key_env target) is redacted from every note and field below —
+        # including before provider resolution succeeds
+        secrets = list(collect_audit_secrets(params))
 
         def audit(note: str) -> str:
-            """Every audit note is key-redacted before it leaves the strategy."""
-            return sanitize(note, (provider.api_key,))
+            return sanitize(note, secrets)
+
+        # the effective prompt version is auditable even when the run degrades
+        # before any request; it is sanitized like every other audit field
+        prompt_version = _prompt_version_of(params, notes, audit)
+        context.telemetry.prompt_version = audit(prompt_version)
+        provider = resolve_provider(params)
+        if provider is not None and provider.api_key not in secrets:
+            secrets.append(provider.api_key)
+        if provider is None:
+            notes.append(
+                audit("llm_baseline: no OpenAI-compatible provider configured; degraded to no-op")
+            )
+            return []
 
         messages, request_notes = build_messages(
             context.page_ir,
@@ -563,17 +576,18 @@ def _record_telemetry(
 ) -> None:
     """Fold the real request outcome into the telemetry accumulator.
 
-    The provider-reported ``total_tokens`` is preserved verbatim (falling
-    back to ``input + output`` only when the provider reports none); the
-    mismatch (if any) is recorded in the audit notes for visibility.
+    The provider-reported ``total_tokens`` is preserved verbatim — an
+    explicitly reported ``0`` stays ``0`` — falling back to
+    ``input + output`` only when the provider reported no usable total
+    (``None``). Any mismatch is recorded in the audit notes for visibility.
     """
     context.telemetry.record_request(
         input_tokens=response.prompt_tokens,
         output_tokens=response.completion_tokens,
         latency_ms=response.latency_ms,
-        total_tokens=response.total_tokens if response.total_tokens > 0 else None,
+        total_tokens=response.total_tokens,
     )
-    if response.total_tokens > 0 and response.total_tokens != (
+    if response.total_tokens is not None and response.total_tokens != (
         response.prompt_tokens + response.completion_tokens
     ):
         context.telemetry.strategy_notes.append(
@@ -586,14 +600,20 @@ def _record_telemetry(
         )
 
 
-def _prompt_version_of(params: dict[str, Any], notes: list[str]) -> str:
+def _prompt_version_of(
+    params: dict[str, Any],
+    notes: list[str],
+    audit: Callable[[str], str],
+) -> str:
     """Resolve the effective prompt version (audit-visible, type-checked)."""
     value = params.get("prompt_version", DEFAULT_PROMPT_VERSION)
     if isinstance(value, str) and value.strip():
         return value
     notes.append(
-        f"llm_baseline: invalid prompt_version {value!r}; using default "
-        f"{DEFAULT_PROMPT_VERSION!r}"
+        audit(
+            f"llm_baseline: invalid prompt_version {value!r}; using default "
+            f"{DEFAULT_PROMPT_VERSION!r}"
+        )
     )
     return DEFAULT_PROMPT_VERSION
 

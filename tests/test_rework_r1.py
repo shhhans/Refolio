@@ -379,7 +379,8 @@ class _RecordingTelemetry:
 def test_malformed_response_with_valid_usage_counts_tokens_too(
     provider_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # well-formed usage + malformed choices: request counted WITH usage
+    # well-formed usage + malformed choices: the billed usage is preserved
+    # (R2 item 3) while the request still degrades to empty patches
     response = {
         "choices": {"not": "a list"},
         "usage": {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33},
@@ -392,9 +393,9 @@ def test_malformed_response_with_valid_usage_counts_tokens_too(
     )
     assert list(LLMBaselineStrategy().propose_patches(context)) == []
     assert context.telemetry.model_requests == 1
-    # tokens only count when the payload is well-formed; here the response is
-    # malformed, so the client reports the failure reason (no usage parsing)
-    assert context.telemetry.input_tokens == 0
+    assert context.telemetry.input_tokens == 11
+    assert context.telemetry.output_tokens == 22
+    assert context.telemetry.total_tokens == 33
 
 
 # ----------------------------------------------------------------------

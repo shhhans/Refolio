@@ -84,12 +84,17 @@ class ResolvedProvider:
 
 @dataclass
 class ChatResponse:
-    """Outcome of one chat-completions call (success or sanitized failure)."""
+    """Outcome of one chat-completions call (success or sanitized failure).
+
+    ``total_tokens`` is ``None`` only when the provider did not report a
+    usable integer total; an explicitly reported ``0`` is preserved as
+    ``0`` (never collapsed into the ``input + output`` fallback).
+    """
 
     content: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
-    total_tokens: int = 0
+    total_tokens: int | None = None
     latency_ms: float = 0.0
     #: ``None`` on success; otherwise a sanitized failure reason (secrets
     #: redacted, no headers, no key material).
@@ -160,6 +165,58 @@ def sanitize(text: str, secrets: Mapping[str, str] | tuple[str, ...] | list[str]
     return sanitized
 
 
+#: Environment variables whose values are credentials in every known
+#: provider configuration. The unified audit sanitizer collects all of them
+#: so notes stay redacted even when a note's text path never touched the
+#: resolved provider key (e.g. values echoed from params or env).
+KNOWN_API_KEY_ENV_VARS: tuple[str, ...] = (
+    "REFOLIO_VLM_API_KEY",
+    "MINIMAX_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ARK_AGENT_API_KEY",
+)
+
+#: Secrets shorter than this are ignored by the collector: a very short
+#: value would redact unrelated common words (false positives).
+MIN_AUDIT_SECRET_LEN = 8
+
+
+def collect_audit_secrets(
+    params: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Collect every credential value usable for audit-note redaction.
+
+    Sources: all :data:`KNOWN_API_KEY_ENV_VARS` values, the env var named by
+    ``params["api_key_env"]`` (custom provider configurations), and the
+    ``params["api_key"]`` value if one was ever passed (defensive: keys
+    belong in env vars, but a stray value must still never reach the
+    audit). Empty and too-short values are filtered out.
+    """
+    env_names = list(KNOWN_API_KEY_ENV_VARS)
+    if params:
+        api_key_env = params.get("api_key_env")
+        if isinstance(api_key_env, str) and api_key_env.strip():
+            env_names.append(api_key_env.strip())
+    values: list[str] = []
+    for name in env_names:
+        value = os.environ.get(name, "")
+        if value:
+            values.append(value)
+    if params:
+        raw_key = params.get("api_key")
+        if isinstance(raw_key, str) and raw_key:
+            values.append(raw_key)
+    unique: list[str] = []
+    for value in values:
+        if len(value) >= MIN_AUDIT_SECRET_LEN and value not in unique:
+            unique.append(value)
+    return tuple(unique)
+
+
 def _http_post_json(
     url: str,
     payload: dict[str, Any],
@@ -213,11 +270,19 @@ def chat_completion(
         )
     latency = (time.perf_counter() - started) * 1000.0
     secrets = (provider.api_key,)
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens: int | None = None
     try:
         usage = parsed.get("usage")
         if usage is not None and not isinstance(usage, dict):
             raise ValueError("malformed response: 'usage' is not an object")
         usage = usage if isinstance(usage, dict) else {}
+        # usage parses first: a billed response keeps its usage numbers even
+        # when the later choices/message parsing fails (error carries them)
+        prompt_tokens = _int_or_zero(usage.get("prompt_tokens"))
+        completion_tokens = _int_or_zero(usage.get("completion_tokens"))
+        total_tokens = _int_or_none(usage.get("total_tokens"))
         choices = parsed.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ValueError("malformed response: 'choices' missing or invalid")
@@ -228,14 +293,17 @@ def chat_completion(
         content = raw_content if isinstance(raw_content, str) else ""
     except Exception as exc:  # malformed payloads degrade, never raise
         return ChatResponse(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
             latency_ms=latency,
             error=_failure_reason(exc, secrets),
         )
     return ChatResponse(
         content=content,
-        prompt_tokens=_int_or_zero(usage.get("prompt_tokens")),
-        completion_tokens=_int_or_zero(usage.get("completion_tokens")),
-        total_tokens=_int_or_zero(usage.get("total_tokens")),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
         latency_ms=latency,
     )
 
@@ -258,6 +326,11 @@ def encode_page_image(image_path: str, *, max_bytes: int = DEFAULT_MAX_IMAGE_BYT
 
 def _int_or_zero(value: Any) -> int:
     return value if isinstance(value, int) and value >= 0 else 0
+
+
+def _int_or_none(value: Any) -> int | None:
+    """Provider integers verbatim (including ``0``); ``None`` when absent/invalid."""
+    return value if isinstance(value, int) and value >= 0 else None
 
 
 def _failure_reason(exc: Exception, secrets: tuple[str, ...] = ()) -> str:
