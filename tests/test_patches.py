@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from refolio.core.docling_codec import decode_page
+from refolio.core.docling_codec import decode_page, encode_page
 from refolio.core.errors import BatchRejectedError  # noqa: F401  (importability check)
 from refolio.core.patches import Patch
 from refolio.core.transaction import apply_patches
@@ -80,13 +80,25 @@ def test_change_role_rejects_table_and_unknown_role(minimal_doc: dict[str, Any])
     assert "unknown role" in result.conflicts[0].message
 
 
-def test_change_role_rejects_nested_caption(minimal_doc: dict[str, Any]) -> None:
-    result = apply_patches(
-        minimal_doc,
+def test_change_role_allows_bound_caption(minimal_doc: dict[str, Any]) -> None:
+    """Body-resident captions bound via captions arrays may change role."""
+    doc = copy.deepcopy(minimal_doc)
+    # move the nested caption out of the picture into the body and bind it
+    doc["pictures"][0]["children"] = []
+    doc["texts"][5]["parent"] = {"$ref": "#/body"}
+    doc["body"]["children"].append({"$ref": "#/texts/5"})
+    doc["pictures"][0]["captions"] = [{"$ref": "#/texts/5"}]
+
+    out = _apply_ok(
+        doc,
         [Patch(id="p1", op="change_role", target_ids=["t5"], payload={"role": "paragraph"})],
     )
-    assert not result.accepted
-    assert "nested caption" in result.conflicts[0].message
+    caption_ref = next(
+        t["self_ref"] for t in out["texts"] if t["text"] == "Figure 1: capacity chart"
+    )
+    assert _node(out, caption_ref)["label"] == "text"
+    # the caption binding stays intact (node identity preserved)
+    assert _node(out, "#/pictures/0")["captions"] == [{"$ref": caption_ref}]
 
 
 # ----------------------------------------------------------------------
@@ -185,6 +197,221 @@ def test_reorder_rejects_nested_and_furniture_blocks(minimal_doc: dict[str, Any]
         ],
     )
     assert not result.accepted
+
+
+def test_merge_blocks_with_children_conflicts_cleanly(minimal_doc: dict[str, Any]) -> None:
+    """Regression (R1 Standards #1): merging a block that still has children
+    must produce a structured conflict — never an escaping
+    DoclingDecodeError — in both batch modes.
+    """
+    doc = copy.deepcopy(minimal_doc)
+    # give t1 a child (move t6 under it, out of g1) so the merge must refuse
+    doc["groups"][1]["children"] = []
+    doc["texts"][6]["parent"] = {"$ref": "#/texts/1"}
+    doc["texts"][1]["children"] = [{"$ref": "#/texts/6"}]
+
+    patches = [Patch(id="p1", op="merge_blocks", target_ids=["t0", "t1"])]
+
+    # all-or-nothing: structured rejection, no exception
+    result = apply_patches(doc, patches)
+    assert not result.accepted
+    assert result.output_doc is None
+    assert len(result.conflicts) == 1
+    assert result.conflicts[0].patch_id == "p1"
+    assert "still has children" in result.conflicts[0].message
+
+    # best-effort: the patch is recorded as rejected, later patches still run,
+    # and the output carries no merge mutation
+    result = apply_patches(
+        doc,
+        [
+            *patches,
+            Patch(id="p2", op="change_role", target_ids=["t4"], payload={"role": "caption"}),
+        ],
+        mode="best-effort",
+    )
+    assert result.accepted
+    assert [p.patch_id for p in result.rejected_patches] == ["p1"]
+    assert "still has children" in (result.rejected_patches[0].reason or "")
+    assert [p.patch_id for p in result.applied_patches] == ["p2"]
+    assert result.output_doc is not None
+    # t1 untouched (validate-before-mutate + rollback): text and children intact
+    assert _node(result.output_doc, "#/texts/1")["text"] == "Highlights"
+    out_t1_children = _node(result.output_doc, "#/texts/1")["children"]
+    assert len(out_t1_children) == 1
+    child_ref = out_t1_children[0]["$ref"]
+    assert _node(result.output_doc, child_ref)["text"] == "Nested inside a plain group"
+
+
+def test_reorganize_table_invalid_header_row_never_pollutes(minimal_doc: dict[str, Any]) -> None:
+    """Regression (R1 Spec B1): a reorganize_table with a late-invalid
+    ``column_header_row`` must not leave the reordered grid behind.
+    """
+    patches = [
+        Patch(
+            id="p1",
+            op="reorganize_table",
+            target_ids=["tb0"],
+            payload={"row_order": [1, 0], "column_header_row": 5},
+        )
+    ]
+    # best-effort: conflict recorded, output table identical to the source
+    result = apply_patches(minimal_doc, patches, mode="best-effort")
+    assert result.accepted
+    assert [p.patch_id for p in result.rejected_patches] == ["p1"]
+    assert result.conflicts[0].kind == "invalid_payload"
+    assert "column_header_row" in result.conflicts[0].message
+    assert result.output_doc is not None
+    assert _node(result.output_doc, "#/tables/0")["data"]["grid"] == _node(
+        minimal_doc, "#/tables/0"
+    )["data"]["grid"]
+    assert _node(result.output_doc, "#/tables/0")["data"]["table_cells"] == _node(
+        minimal_doc, "#/tables/0"
+    )["data"]["table_cells"]
+
+    # all-or-nothing: clean structured rejection (no StalePageIRError)
+    result = apply_patches(minimal_doc, patches)
+    assert not result.accepted
+    assert result.output_doc is None
+    assert result.conflicts[0].patch_id == "p1"
+    assert result.conflicts[0].op == "reorganize_table"
+
+
+def test_single_rejected_patch_returns_complete_audit_record(
+    minimal_doc: dict[str, Any],
+) -> None:
+    """Regression (R1 Spec B1): a lone failing patch must yield a full
+    AuditRecord through run_repair — never an uncaught StalePageIRError.
+    """
+    from refolio.core.run_config import RunConfig, StrategySpec
+    from refolio.service.pipeline import run_repair
+    from refolio.strategy.base import StrategyContext
+
+    class _InvalidReorganizeStrategy:
+        name = "invalid-reorganize"
+
+        def propose_patches(self, context: StrategyContext) -> list[Patch]:
+            target = next(b.id for b in context.page_ir.blocks if b.kind == "table")
+            assert target is not None
+            return [
+                Patch(
+                    id="bad1",
+                    op="reorganize_table",
+                    target_ids=[target],
+                    payload={"row_order": [1, 0], "column_header_row": 99},
+                )
+            ]
+
+    config = RunConfig(strategy=StrategySpec(name="invalid-reorganize"))
+    result = run_repair(
+        minimal_doc, strategy=_InvalidReorganizeStrategy(), config=config
+    )
+    assert result.accepted is False
+    assert result.output_doc is None
+    audit = result.audit
+    assert audit.accepted is False
+    assert len(audit.conflicts) == 1
+    assert audit.conflicts[0].patch_id == "bad1"
+    assert audit.conflicts[0].op == "reorganize_table"
+    assert "column_header_row" in audit.conflicts[0].message
+    assert audit.config_hash == config.config_hash()
+    assert len(audit.input_hash) == 64
+    assert audit.output_hash == audit.input_hash  # rejected batch: source is the output
+    assert audit.invariant_report is not None
+
+    # best-effort variant: same patch skipped, identity output, conflict recorded
+    result = run_repair(
+        minimal_doc,
+        strategy=_InvalidReorganizeStrategy(),
+        config=config,
+        mode="best-effort",
+    )
+    assert result.accepted is True
+    assert result.output_doc == minimal_doc
+    assert [c.patch_id for c in result.audit.conflicts] == ["bad1"]
+    assert [p.patch_id for p in result.audit.rejected_patches] == ["bad1"]
+
+
+def test_failed_best_effort_patch_does_not_poison_later_patches(
+    minimal_doc: dict[str, Any],
+) -> None:
+    """After an isolated failure the working tree is clean: a later valid
+    patch still encodes (no stale-IR/dirty-cache effects).
+    """
+    result = apply_patches(
+        minimal_doc,
+        [
+            Patch(
+                id="p1",
+                op="reorganize_table",
+                target_ids=["tb0"],
+                payload={"row_order": [1, 0], "column_header_row": 42},
+            ),
+            Patch(id="p2", op="change_role", target_ids=["t4"], payload={"role": "caption"}),
+        ],
+        mode="best-effort",
+    )
+    assert result.accepted
+    assert result.output_doc is not None
+    out = result.output_doc
+    # failed patch: grid untouched
+    assert _node(out, "#/tables/0")["data"]["grid"] == _node(minimal_doc, "#/tables/0")[
+        "data"
+    ]["grid"]
+    # later patch applied
+    assert _node(out, "#/texts/4")["label"] == "caption"
+
+
+def test_reorder_is_slot_preserving_for_transparent_groups(minimal_doc: dict[str, Any]) -> None:
+    """A transparent group container mid-body keeps its original slot.
+
+    Regression (R1 Standards #2 / Spec B2): the old implementation appended
+    non-reorderable body children (like the transparent group ``g1``) to the
+    end of the body, silently moving the group and its subtree to the end of
+    the reading order.
+    """
+    doc = copy.deepcopy(minimal_doc)
+    # move g1 from the last body slot to index 1 (between t0 and t1)
+    doc["body"]["children"] = [
+        {"$ref": "#/texts/0"},
+        {"$ref": "#/groups/1"},
+        {"$ref": "#/texts/1"},
+        {"$ref": "#/groups/0"},
+        {"$ref": "#/texts/4"},
+        {"$ref": "#/tables/0"},
+        {"$ref": "#/pictures/0"},
+    ]
+    result = apply_patches(
+        doc,
+        [
+            Patch(
+                id="p1",
+                op="reorder",
+                payload={"order": ["tb0", "t0", "g0", "t1", "t4", "p0"]},
+            )
+        ],
+    )
+    assert result.accepted, [c.message for c in result.conflicts]
+    assert result.output_doc is not None
+    out = result.output_doc
+    body_refs = [c["$ref"] for c in out["body"]["children"]]
+    # slot 1 still holds the transparent group container (original slot);
+    # its subtree (t6) stays right there in reading order. Output refs are
+    # re-indexed, so assert by resolved content rather than old ref names.
+    container = _node(out, body_refs[1])
+    assert container["self_ref"].startswith("#/groups/")
+    group_child_ref = container["children"][0]["$ref"]
+    assert _node(out, group_child_ref)["text"] == "Nested inside a plain group"
+    ir = decode_page(out)
+    t6_block = next(
+        b for b in ir.blocks if b.raw_anchor and b.raw_anchor.self_ref == group_child_ref
+    )
+    assert t6_block.order == 1
+    assert ir.block("tb0").order == 0
+    # full reading sequence: table, group-subtree paragraph, then the
+    # reorderable blocks in the requested order
+    kinds = [b.kind for b in ir.body_blocks()]
+    assert kinds == ["table", "paragraph", "heading", "list", "heading", "paragraph", "image"]
 
 
 # ----------------------------------------------------------------------
@@ -367,29 +594,31 @@ def test_reorganize_table_rejects_bad_row_order(minimal_doc: dict[str, Any]) -> 
 # ----------------------------------------------------------------------
 # bind / unbind caption
 # ----------------------------------------------------------------------
-def test_bind_and_unbind_caption(minimal_doc: dict[str, Any]) -> None:
-    # t5 is already caption_of=p0 via tree nesting; bind it to the table too -> conflict
+def test_nested_caption_is_passthrough_not_block(minimal_doc: dict[str, Any]) -> None:
+    """Captions nested inside picture subtrees are never IR blocks.
+
+    Readeva's ``walkChildren`` does not descend into picture/table nodes, so
+    the IR must not promote them to reader-visible blocks; they pass through
+    encoding untouched. Targeting them by id is an unknown-block conflict.
+    """
+    ir = decode_page(minimal_doc)
+    assert ir.block("t5") is None  # nested caption: passthrough, not a block
+
     result = apply_patches(
         minimal_doc,
         [Patch(id="p1", op="bind_caption", target_ids=["tb0"], payload={"caption_id": "t5"})],
     )
     assert not result.accepted
-    assert "already bound" in result.conflicts[0].message
+    assert "unknown block id" in result.conflicts[0].message
 
-    # free t5 from the picture first (it is a tree child -> cannot unbind)
-    result = apply_patches(
-        minimal_doc,
-        [Patch(id="p1", op="unbind_caption", target_ids=["p0"], payload={"caption_id": "t5"})],
-    )
-    assert not result.accepted
-    assert "structural child" in result.conflicts[0].message
+    # the nested node itself passes through untouched on encode
+    output = encode_page(ir, minimal_doc)
+    assert output == minimal_doc
 
 
 def test_bind_caption_via_captions_array(minimal_doc: dict[str, Any]) -> None:
     """A body-level caption (not a tree child) binds via the captions array."""
-    from tests.conftest import load_minimal_doc
-
-    doc = load_minimal_doc()
+    doc = copy.deepcopy(minimal_doc)
     # detach t5 from the picture and hang it off the body directly
     doc["pictures"][0]["children"] = []
     doc["texts"][5]["parent"] = {"$ref": "#/body"}

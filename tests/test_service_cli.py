@@ -177,7 +177,6 @@ def test_cli_inspect(minimal_doc: dict[str, Any], tmp_path: Any, capsys: pytest.
     assert "[tb0] table" in out
     assert "[p0] image" in out
     assert "[t7] furniture" in out
-    assert "caption_of=p0" in out
 
 
 def test_cli_apply_writes_output(

@@ -31,8 +31,7 @@ def test_decode_block_sequence(minimal_doc: dict[str, Any]) -> None:
         ("t4", "paragraph", 3, None, None),
         ("tb0", "table", 4, None, None),
         ("p0", "image", 5, None, None),
-        ("t5", "paragraph", 6, None, "p0"),  # nested caption of the picture
-        ("t6", "paragraph", 7, None, None),  # inside transparent group g1
+        ("t6", "paragraph", 6, None, None),  # inside transparent group g1
         ("t7", "furniture", None, 0, None),
         ("t8", "furniture", None, 1, None),
     ]

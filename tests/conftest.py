@@ -17,6 +17,14 @@ def load_minimal_doc() -> dict[str, Any]:
     return json.loads(MINIMAL_DOC_PATH.read_text(encoding="utf-8"))
 
 
+MIXED_LISTS_DOC_PATH = FIXTURES_DIR / "mixed_lists_document.json"
+
+
+def load_mixed_lists_doc() -> dict[str, Any]:
+    """Doc with mixed ``enumerated`` list segments and caption variants."""
+    return json.loads(MIXED_LISTS_DOC_PATH.read_text(encoding="utf-8"))
+
+
 @pytest.fixture()
 def minimal_doc() -> dict[str, Any]:
     """The脱敏 minimal single-page DoclingDocument (fresh deep copy per test)."""

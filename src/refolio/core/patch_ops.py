@@ -117,14 +117,12 @@ def op_change_role(state: OpState, patch: Patch) -> None:
 
     Payload: ``{"role": "heading"|"paragraph"|"caption"|"footnote"|"code"|
     "formula", "level"?: int}``
+
+    Body-resident caption blocks (bound via ``captions`` arrays) may change
+    role freely: the node identity is preserved, so caption $refs stay valid.
     """
     block = _get_block(state, _one_target(patch))
     _require_kind(block, TEXT_BLOCK_KINDS, "change_role")
-    if block.caption_of is not None:
-        raise PatchConflictError(
-            f"change_role: block {block.id!r} is a nested caption; only top-level text "
-            "blocks can change role"
-        )
     role = patch.payload.get("role")
     if role == "heading":
         level = patch.payload.get("level")
@@ -202,11 +200,16 @@ def _top_level_body_block_refs(state: OpState, block: IRBlock) -> list[str]:
 
 
 def op_reorder(state: OpState, patch: Patch) -> None:
-    """Reorder the top-level reading sequence of the body.
+    """Reorder the top-level reading sequence of the body (slot-preserving).
 
     Payload: ``{"order": [block_id, ...]}`` — a full permutation of the
     current top-level body blocks (furniture blocks and blocks nested in
     groups cannot be reordered).
+
+    Non-reorderable ``#/body`` children (transparent group containers,
+    furniture-labeled nodes) keep their *original slot indices*; the
+    reorderable blocks fill, in payload order, exactly the slots those
+    blocks occupy now. Nothing is ever pushed to the end of the body.
     """
     order = patch.payload.get("order")
     if not isinstance(order, list) or not order:
@@ -224,12 +227,27 @@ def op_reorder(state: OpState, patch: Patch) -> None:
             f"blocks {sorted(top_ids)}, got {requested!r}"
         )
     by_id = {b.id: b for b in top_level}
-    new_refs: list[str] = []
+    # participating refs in the requested order; several blocks may share an
+    # anchor (list segments split from one group), so dedupe.
+    participating_order: list[str] = []
+    seen: set[str] = set()
     for block_id in requested:
-        new_refs.extend(_top_level_body_block_refs(state, by_id[block_id]))
+        for ref in _top_level_body_block_refs(state, by_id[block_id]):
+            if ref not in seen:
+                seen.add(ref)
+                participating_order.append(ref)
     current = state.store.children("#/body")
-    leftovers = [ref for ref in current if ref not in set(new_refs)]
-    state.store.set_children_order("#/body", new_refs + leftovers)
+    participating = set(participating_order)
+    free_slots = [i for i, ref in enumerate(current) if ref in participating]
+    if len(free_slots) != len(participating_order):
+        raise PatchConflictError(
+            f"reorder: participating blocks occupy {len(free_slots)} body slots "
+            f"but the requested order covers {len(participating_order)} refs"
+        )
+    new_children = list(current)
+    for slot, ref in zip(free_slots, participating_order, strict=True):
+        new_children[slot] = ref
+    state.store.set_children_order("#/body", new_children)
 
 
 def op_split_block(state: OpState, patch: Patch) -> None:
@@ -244,7 +262,9 @@ def op_split_block(state: OpState, patch: Patch) -> None:
     block = _get_block(state, _one_target(patch))
     _require_kind(block, TEXT_BLOCK_KINDS, "split_block")
     if block.caption_of is not None:
-        raise PatchConflictError(f"split_block: block {block.id!r} is a nested caption")
+        raise PatchConflictError(
+            f"split_block: block {block.id!r} is bound as a caption; unbind it first"
+        )
     parts = patch.payload.get("parts")
     if not isinstance(parts, list) or len(parts) < 2:
         raise PatchConflictError("split_block: payload requires 'parts' with >= 2 entries")
@@ -315,7 +335,9 @@ def op_merge_blocks(state: OpState, patch: Patch) -> None:
     for b in blocks:
         _require_kind(b, TEXT_BLOCK_KINDS, "merge_blocks")
         if b.caption_of is not None:
-            raise PatchConflictError(f"merge_blocks: block {b.id!r} is a nested caption")
+            raise PatchConflictError(
+                f"merge_blocks: block {b.id!r} is bound as a caption; unbind it first"
+            )
     refs = [_anchor_ref(b) for b in blocks]
     parent_refs: list[str] = []
     for ref in refs:
@@ -333,6 +355,12 @@ def op_merge_blocks(state: OpState, patch: Patch) -> None:
     if max(positions) - min(positions) != len(positions) - 1:
         raise PatchConflictError("merge_blocks: targets must be contiguous in reading order")
     ordered_refs = [siblings[p] for p in sorted(positions)]
+    # validate-before-mutate: every node that will be removed must be
+    # childless, otherwise the transaction's structural contract would break
+    # mid-mutation (and a raw DoclingDecodeError would pierce the conflict
+    # recording).
+    for ref in ordered_refs[1:]:
+        _node_children_empty(state, ref)
     texts = [state.store.node(ref).get("text") or "" for ref in ordered_refs]
     merged_text = patch.payload.get("text")
     if merged_text is not None and not isinstance(merged_text, str):
@@ -379,6 +407,10 @@ def op_reorganize_table(state: OpState, patch: Patch) -> None:
     Payload: ``{"row_order"?: [int, ...]}`` (permutation of row indices) and
     ``"column_header_row"?: int | None`` (new header row index; ``None``
     clears the header flag). Cell texts and provenance are untouched.
+
+    Strictly validate-first: both payload keys are fully validated before
+    any mutation, so a rejected patch can never leave a half-reorganized
+    grid behind (atomicity relies on it).
     """
     block = _get_block(state, _one_target(patch))
     _require_kind(block, ("table",), "reorganize_table")
@@ -387,31 +419,45 @@ def op_reorganize_table(state: OpState, patch: Patch) -> None:
     data = node.get("data")
     if not isinstance(data, dict) or not isinstance(data.get("grid"), list):
         raise PatchConflictError(f"reorganize_table: table {ref!r} has no grid data")
-    grid: list[list[dict[str, Any]]] = data["grid"]
+    grid: list[Any] = data["grid"]
     n_rows = len(grid)
+
+    # ---- full validation phase (no mutation) ----
     row_order = patch.payload.get("row_order")
+    validated_row_order: list[int] | None = None
     if row_order is not None:
         if (
             not isinstance(row_order, list)
-            or sorted(row_order) != list(range(n_rows))
             or len(row_order) != n_rows
+            or any(not isinstance(i, int) or isinstance(i, bool) for i in row_order)
+            or sorted(row_order) != list(range(n_rows))
         ):
             raise PatchConflictError(
                 f"reorganize_table: 'row_order' must be a permutation of 0..{n_rows - 1}"
             )
-        data["grid"] = [
-            copy.deepcopy(grid[i]) if isinstance(grid[i], list) else [] for i in row_order
-        ]
-        _update_row_offsets(node, data["grid"])
-    header_row = patch.payload.get("column_header_row", "__absent__")
-    if header_row != "__absent__":
+        validated_row_order = row_order
+    has_header_update = "column_header_row" in patch.payload
+    validated_header_row: int | None = None
+    if has_header_update:
+        header_row = patch.payload["column_header_row"]
         if header_row is not None and (
-            not isinstance(header_row, int) or not 0 <= header_row < n_rows
+            not isinstance(header_row, int)
+            or isinstance(header_row, bool)
+            or not 0 <= header_row < n_rows
         ):
             raise PatchConflictError(
                 f"reorganize_table: 'column_header_row' must be an int in 0..{n_rows - 1} or None"
             )
-        _apply_header_flags(node, data["grid"], header_row)
+        validated_header_row = header_row
+
+    # ---- mutation phase (validation complete) ----
+    if validated_row_order is not None:
+        data["grid"] = [
+            copy.deepcopy(grid[i]) if isinstance(grid[i], list) else [] for i in validated_row_order
+        ]
+        _update_row_offsets(node, data["grid"])
+    if has_header_update:
+        _apply_header_flags(node, data["grid"], validated_header_row)
 
 
 def _update_row_offsets(table_node: dict[str, Any], grid: list[Any]) -> None:

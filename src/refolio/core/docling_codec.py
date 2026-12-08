@@ -24,6 +24,14 @@ Design notes
   groups, ``table`` + ``table_cells``/grid, ``picture``) are preserved;
   ``prov[0].bbox`` with ``coord_origin`` is kept verbatim; image resources
   keep legal ``data:`` / ``http(s)://`` URIs.
+- Block model mirrors Readeva's consumption exactly:
+  - list blocks merge only *adjacent* ``list_item`` nodes sharing the same
+    ``ordered`` flag (Readeva ``pushListItem`` splits on ``ordered`` change);
+  - nodes nested inside ``picture`` / ``table`` subtrees (e.g. structural
+    caption children) are *never* promoted to reader-visible blocks — Readeva
+    does not descend into those subtrees; they pass through untouched.
+    ``caption_of`` is derived exclusively from table/picture ``captions``
+    ref arrays pointing at body-resident caption blocks.
 
 Single-page boundary (slice #1): exactly one page; the four Readeva-visible
 containers (``texts`` / ``tables`` / ``pictures`` / ``groups``) only. Any
@@ -109,8 +117,20 @@ class _Decoder:
         self.blocks: list[IRBlock] = []
         self._body_order = 0
         self._furniture_order = 0
+        self._id_counts: dict[str, int] = {}
 
     # -- helpers -------------------------------------------------------
+    def _allocate_block_id(self, ref: str) -> str:
+        """Unique block id for a node ref; repeats get ``#n`` suffixes.
+
+        Several blocks may share one anchor node (e.g. a list group whose
+        items carry mixed ``enumerated`` flags splits into several blocks
+        anchored at the same group node), so ids are uniquified per decode.
+        """
+        base = block_id_from_ref(ref)
+        count = self._id_counts.get(base, 0)
+        self._id_counts[base] = count + 1
+        return base if count == 0 else f"{base}#{count}"
     def _provenance_of(self, node: dict[str, Any]) -> list[ProvEntry]:
         entries: list[ProvEntry] = []
         raw_prov = node.get("prov") or []
@@ -159,7 +179,7 @@ class _Decoder:
         label = node.get("label") or "unspecified"
         return self._add_block(
             IRBlock(
-                id=block_id_from_ref(ref),
+                id=self._allocate_block_id(ref),
                 kind="furniture",
                 order=None,
                 payload=FurniturePayload(text=node.get("text") or "", sub_role=label),
@@ -180,13 +200,21 @@ class _Decoder:
             self._emit_furniture_subtree(child)
 
     def _walk_body(self, parent_ref: str, group_ref: str | None) -> None:
-        """Route the children of one tree level, buffering list_item runs."""
+        """Route the children of one tree level.
+
+        ``list_item`` runs are buffered and flushed as list blocks — but a
+        run *splits* whenever the ``enumerated`` flag changes, mirroring
+        Readeva's ``pushListItem`` behavior.
+        """
         run: list[str] = []
+        run_ordered: bool | None = None
 
         def flush_run() -> None:
+            nonlocal run, run_ordered
             if run:
-                self._emit_run_list(list(run), parent_ref, group_ref)
-                run.clear()
+                self._emit_run_list(run, parent_ref, group_ref, ordered=bool(run_ordered))
+            run = []
+            run_ordered = None
 
         for ref in self.store.children(parent_ref):
             node = self.store.node(ref)
@@ -196,7 +224,12 @@ class _Decoder:
                 continue
             label = node.get("label")
             if label == "list_item":
+                ordered = node.get("enumerated") is True
+                if run_ordered is not None and ordered != run_ordered:
+                    flush_run()
                 run.append(ref)
+                if run_ordered is None:
+                    run_ordered = ordered
                 continue
             flush_run()
             if is_list_group_node(node):
@@ -231,7 +264,7 @@ class _Decoder:
         level_int = int(level) if isinstance(level, int) and level >= 1 else default_level
         self._add_block(
             IRBlock(
-                id=block_id_from_ref(ref),
+                id=self._allocate_block_id(ref),
                 kind="heading",
                 payload=HeadingPayload(text=node.get("text") or "", level=level_int),
                 group_id=group_ref,
@@ -244,7 +277,7 @@ class _Decoder:
         node = self.store.node(ref)
         return self._add_block(
             IRBlock(
-                id=block_id_from_ref(ref),
+                id=self._allocate_block_id(ref),
                 kind="paragraph",
                 payload=ParagraphPayload(text=node.get("text") or ""),
                 group_id=group_ref,
@@ -253,18 +286,24 @@ class _Decoder:
             )
         )
 
-    def _emit_run_list(self, item_refs: list[str], parent_ref: str, group_ref: str | None) -> None:
-        """A run of sibling ``list_item`` nodes outside a list group."""
+    def _emit_run_list(
+        self, item_refs: list[str], parent_ref: str, group_ref: str | None, *, ordered: bool
+    ) -> None:
+        """A run of sibling ``list_item`` nodes outside a list group.
+
+        All items in the run share the same ``enumerated`` flag (the decoder
+        splits runs on flag changes to mirror Readeva).
+        """
         anchor = item_refs[0]
         first = self.store.node(anchor)
         items = [self._list_item(r) for r in item_refs]
         self._add_block(
             IRBlock(
-                id=block_id_from_ref(anchor),
+                id=self._allocate_block_id(anchor),
                 kind="list",
                 payload=ListPayload(
                     items=items,
-                    ordered=first.get("enumerated") is True,
+                    ordered=ordered,
                     item_refs=list(item_refs),
                     group_anchored=False,
                 ),
@@ -275,37 +314,54 @@ class _Decoder:
         )
 
     def _emit_group_list(self, group_ref: str, enclosing_group: str | None) -> None:
-        """A Docling list group node: one list block anchored at the group."""
-        item_refs: list[str] = []
-        others: list[str] = []
+        """A Docling list group node: one list block per same-``ordered`` run.
+
+        Readeva walks group children through the same ``pushListItem`` logic,
+        so a group whose items carry mixed ``enumerated`` flags produces
+        several list blocks. All segments stay anchored at the group node;
+        the raw tree is untouched (segments are a pure IR view).
+        """
+        current: list[str] = []
+        current_ordered: bool | None = None
+
+        def flush_segment() -> None:
+            nonlocal current, current_ordered
+            if current:
+                seg_first = self.store.node(current[0])
+                self._add_block(
+                    IRBlock(
+                        id=self._allocate_block_id(group_ref),
+                        kind="list",
+                        payload=ListPayload(
+                            items=[self._list_item(r) for r in current],
+                            ordered=seg_first.get("enumerated") is True,
+                            item_refs=list(current),
+                            group_anchored=True,
+                        ),
+                        group_id=enclosing_group,
+                        provenance=self._provenance_of(seg_first),
+                        raw_anchor=self._anchor(group_ref),
+                    )
+                )
+            current = []
+            current_ordered = None
+
         for child in self.store.children(group_ref):
             child_node = self.store.node(child)
             if child_node.get("label") == "list_item" and not is_furniture_node(child_node):
-                item_refs.append(child)
+                ordered = child_node.get("enumerated") is True
+                if current_ordered is not None and ordered != current_ordered:
+                    flush_segment()
+                current.append(child)
+                if current_ordered is None:
+                    current_ordered = ordered
             else:
-                others.append(child)
-        first_item = self.store.node(item_refs[0]) if item_refs else {}
-        self._add_block(
-            IRBlock(
-                id=block_id_from_ref(group_ref),
-                kind="list",
-                payload=ListPayload(
-                    items=[self._list_item(r) for r in item_refs],
-                    ordered=first_item.get("enumerated") is True if item_refs else False,
-                    item_refs=item_refs,
-                    group_anchored=True,
-                ),
-                group_id=enclosing_group,
-                provenance=self._provenance_of(first_item) if item_refs else [],
-                raw_anchor=self._anchor(group_ref),
-            )
-        )
-        for ref in others:
-            node = self.store.node(ref)
-            if is_furniture_node(node):
-                self._furniture_block(ref)
-            else:
-                self._walk_body(ref, group_ref=group_ref)
+                flush_segment()
+                if is_furniture_node(child_node):
+                    self._furniture_block(child)
+                else:
+                    self._walk_body(child, group_ref=group_ref)
+        flush_segment()
 
     def _list_item(self, ref: str) -> ListItem:
         node = self.store.node(ref)
@@ -353,9 +409,9 @@ class _Decoder:
             data.get("num_cols")
             or max((len(r) for r in grid if isinstance(r, list)), default=0)
         )
-        block = self._add_block(
+        self._add_block(
             IRBlock(
-                id=block_id_from_ref(ref),
+                id=self._allocate_block_id(ref),
                 kind="table",
                 payload=TablePayload(
                     rows=num_rows, cols=num_cols, cells=cells, column_header=column_header
@@ -365,7 +421,8 @@ class _Decoder:
                 raw_anchor=self._anchor(ref),
             )
         )
-        self._emit_inner_captions(ref, block)
+        # Table children (incl. structural caption nodes) are passthrough:
+        # Readeva's walkChildren never descends into table subtrees.
 
     def _resolve_table_cell(
         self,
@@ -396,9 +453,9 @@ class _Decoder:
         node = self.store.node(ref)
         image = node.get("image") or {}
         uri = image.get("uri") if isinstance(image, dict) else None
-        block = self._add_block(
+        self._add_block(
             IRBlock(
-                id=block_id_from_ref(ref),
+                id=self._allocate_block_id(ref),
                 kind="image",
                 payload=ImagePayload(
                     image_uri=uri if isinstance(uri, str) else None,
@@ -409,28 +466,19 @@ class _Decoder:
                 raw_anchor=self._anchor(ref),
             )
         )
-        self._emit_inner_captions(ref, block)
-
-    def _emit_inner_captions(self, owner_ref: str, owner_block: IRBlock) -> None:
-        """Caption nodes nested under a table/picture become caption blocks.
-
-        Other nested nodes (e.g. OCR text inside a picture region) are *not*
-        reader-visible blocks; they stay anchored to their owner and pass
-        through encoding untouched.
-        """
-        for child in self.store.children(owner_ref):
-            node = self.store.node(child)
-            if node.get("label") == "caption":
-                caption_block = self._emit_paragraph_like(child, None)
-                caption_block.caption_of = owner_block.id
-            # non-caption nested nodes are intentionally not blocks
+        # Nodes nested inside picture/table subtrees (e.g. structural caption
+        # children) are intentionally NOT reader-visible blocks: Readeva's
+        # walkChildren never descends into picture/table nodes. They stay
+        # anchored to their owner and pass through encoding untouched.
 
     def link_captions_arrays(self) -> None:
         """Derive ``caption_of`` from table/picture ``captions`` ref arrays.
 
-        This makes ``bind_caption`` / ``unbind_caption`` visible in the IR
-        even when the caption node is a body-level sibling rather than a
-        structural child of its target.
+        This is the only caption-binding view in the IR: captions that are
+        body-resident blocks referenced via ``captions`` $refs (the Docling
+        standard association) get ``caption_of`` pointing at their target.
+        Structural caption children inside picture/table subtrees are not
+        blocks (Readeva never renders them) and stay passthrough.
         """
         by_anchor = {b.raw_anchor.self_ref if b.raw_anchor else None: b for b in self.blocks}
         for ref, node in self.store.nodes.items():
