@@ -1,0 +1,458 @@
+{
+  "schema_name": "DoclingDocument",
+  "version": "1.10.0",
+  "name": "edge-cases-page",
+  "origin": {
+    "mimetype": "application/pdf",
+    "binary_hash": 55667788990011223,
+    "filename": "edge-cases.pdf"
+  },
+  "body": {
+    "self_ref": "#/body",
+    "children": [
+      { "$ref": "#/texts/0" },
+      { "$ref": "#/groups/0" },
+      { "$ref": "#/groups/1" },
+      { "$ref": "#/texts/5" },
+      { "$ref": "#/texts/6" },
+      { "$ref": "#/groups/2" },
+      { "$ref": "#/texts/9" },
+      { "$ref": "#/texts/10" },
+      { "$ref": "#/texts/11" },
+      { "$ref": "#/texts/12" },
+      { "$ref": "#/texts/13" },
+      { "$ref": "#/groups/3" },
+      { "$ref": "#/groups/4" },
+      { "$ref": "#/texts/18" }
+    ],
+    "content_layer": "body",
+    "name": "_root_",
+    "label": "unspecified"
+  },
+  "furniture": {
+    "self_ref": "#/furniture",
+    "children": [{ "$ref": "#/texts/19" }],
+    "content_layer": "furniture",
+    "name": "_root_",
+    "label": "unspecified"
+  },
+  "texts": [
+    {
+      "self_ref": "#/texts/0",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "title",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 760.0, "r": 240.0, "b": 740.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 10]
+        }
+      ],
+      "orig": "Edge Cases",
+      "text": "Edge Cases"
+    },
+    {
+      "self_ref": "#/texts/1",
+      "parent": { "$ref": "#/groups/0" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 720.0, "r": 280.0, "b": 706.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 9]
+        }
+      ],
+      "orig": "• Adjacent a1",
+      "text": "Adjacent a1",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/2",
+      "parent": { "$ref": "#/groups/0" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 700.0, "r": 280.0, "b": 686.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 9]
+        }
+      ],
+      "orig": "• Adjacent a2",
+      "text": "Adjacent a2",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/3",
+      "parent": { "$ref": "#/groups/1" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 680.0, "r": 280.0, "b": 666.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 9]
+        }
+      ],
+      "orig": "• Adjacent b1",
+      "text": "Adjacent b1",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/4",
+      "parent": { "$ref": "#/groups/1" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 660.0, "r": 280.0, "b": 646.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 9]
+        }
+      ],
+      "orig": "• Adjacent b2",
+      "text": "Adjacent b2",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/5",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "text",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 630.0, "r": 300.0, "b": 610.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 13]
+        }
+      ],
+      "orig": "Separator one.",
+      "text": "Separator one."
+    },
+    {
+      "self_ref": "#/texts/6",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 590.0, "r": 300.0, "b": 576.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 17]
+        }
+      ],
+      "orig": "• Loose before group",
+      "text": "Loose before group",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/7",
+      "parent": { "$ref": "#/groups/2" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 570.0, "r": 280.0, "b": 556.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 8]
+        }
+      ],
+      "orig": "• Group item 1",
+      "text": "Group item 1",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/8",
+      "parent": { "$ref": "#/groups/2" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 550.0, "r": 280.0, "b": 536.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 8]
+        }
+      ],
+      "orig": "• Group item 2",
+      "text": "Group item 2",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/9",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "text",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 520.0, "r": 300.0, "b": 500.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 13]
+        }
+      ],
+      "orig": "Separator two.",
+      "text": "Separator two."
+    },
+    {
+      "self_ref": "#/texts/10",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 480.0, "r": 290.0, "b": 466.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 15]
+        }
+      ],
+      "orig": "• Before furniture",
+      "text": "Before furniture",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/11",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "furniture",
+      "label": "page_footer",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 60.0, "r": 140.0, "b": 50.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 6]
+        }
+      ],
+      "orig": "Page 1",
+      "text": "Page 1"
+    },
+    {
+      "self_ref": "#/texts/12",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 460.0, "r": 290.0, "b": 446.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 14]
+        }
+      ],
+      "orig": "• After furniture",
+      "text": "After furniture",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/13",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "text",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 430.0, "r": 300.0, "b": 410.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 14]
+        }
+      ],
+      "orig": "Separator three.",
+      "text": "Separator three."
+    },
+    {
+      "self_ref": "#/texts/14",
+      "parent": { "$ref": "#/groups/3" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 390.0, "r": 300.0, "b": 376.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 20]
+        }
+      ],
+      "orig": "• Group item before text",
+      "text": "Group item before text",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/15",
+      "parent": { "$ref": "#/groups/3" },
+      "children": [],
+      "content_layer": "body",
+      "label": "text",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 370.0, "r": 310.0, "b": 356.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 26]
+        }
+      ],
+      "orig": "Paragraph inside list group",
+      "text": "Paragraph inside list group"
+    },
+    {
+      "self_ref": "#/texts/16",
+      "parent": { "$ref": "#/groups/3" },
+      "children": [],
+      "content_layer": "body",
+      "label": "list_item",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 330.0, "r": 305.0, "b": 316.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 21]
+        }
+      ],
+      "orig": "• Group item after picture",
+      "text": "Group item after picture",
+      "enumerated": false,
+      "marker": "•"
+    },
+    {
+      "self_ref": "#/texts/17",
+      "parent": { "$ref": "#/groups/4" },
+      "children": [],
+      "content_layer": "body",
+      "label": "text",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 300.0, "r": 310.0, "b": 286.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 23]
+        }
+      ],
+      "orig": "Text inside plain group",
+      "text": "Text inside plain group"
+    },
+    {
+      "self_ref": "#/texts/18",
+      "parent": { "$ref": "#/body" },
+      "children": [],
+      "content_layer": "body",
+      "label": "text",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 270.0, "r": 300.0, "b": 250.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 14]
+        }
+      ],
+      "orig": "Final paragraph.",
+      "text": "Final paragraph."
+    },
+    {
+      "self_ref": "#/texts/19",
+      "parent": { "$ref": "#/furniture" },
+      "children": [],
+      "content_layer": "furniture",
+      "label": "page_header",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 72.0, "t": 780.0, "r": 180.0, "b": 770.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 12]
+        }
+      ],
+      "orig": "Edge Header",
+      "text": "Edge Header"
+    }
+  ],
+  "tables": [],
+  "pictures": [
+    {
+      "self_ref": "#/pictures/0",
+      "parent": { "$ref": "#/groups/3" },
+      "children": [],
+      "content_layer": "body",
+      "label": "picture",
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": { "l": 79.0, "t": 350.0, "r": 250.0, "b": 340.0, "coord_origin": "BOTTOMLEFT" },
+          "charspan": [0, 0]
+        }
+      ],
+      "captions": [],
+      "references": [],
+      "footnotes": [],
+      "annotations": [],
+      "image": {
+        "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+        "mimetype": "image/png"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "self_ref": "#/groups/0",
+      "parent": { "$ref": "#/body" },
+      "children": [{ "$ref": "#/texts/1" }, { "$ref": "#/texts/2" }],
+      "content_layer": "body",
+      "name": "list",
+      "label": "list"
+    },
+    {
+      "self_ref": "#/groups/1",
+      "parent": { "$ref": "#/body" },
+      "children": [{ "$ref": "#/texts/3" }, { "$ref": "#/texts/4" }],
+      "content_layer": "body",
+      "name": "list",
+      "label": "list"
+    },
+    {
+      "self_ref": "#/groups/2",
+      "parent": { "$ref": "#/body" },
+      "children": [{ "$ref": "#/texts/7" }, { "$ref": "#/texts/8" }],
+      "content_layer": "body",
+      "name": "list",
+      "label": "list"
+    },
+    {
+      "self_ref": "#/groups/3",
+      "parent": { "$ref": "#/body" },
+      "children": [
+        { "$ref": "#/texts/14" },
+        { "$ref": "#/texts/15" },
+        { "$ref": "#/pictures/0" },
+        { "$ref": "#/texts/16" }
+      ],
+      "content_layer": "body",
+      "name": "list",
+      "label": "list"
+    },
+    {
+      "self_ref": "#/groups/4",
+      "parent": { "$ref": "#/body" },
+      "children": [{ "$ref": "#/texts/17" }],
+      "content_layer": "body",
+      "name": "group",
+      "label": "group"
+    }
+  ],
+  "pages": {
+    "1": { "size": { "width": 612.0, "height": 792.0 }, "page_no": 1 }
+  }
+}
