@@ -1,9 +1,12 @@
-"""Refolio CLI: version, inspect, apply.
+"""Refolio CLI: version, inspect, apply, eval.
 
 - ``refolio version``                 print the package version
 - ``refolio inspect <docling.json>``  decode the PageIR and print a block summary
 - ``refolio apply <docling.json> <patches.json> [-o out.json]``
                                       apply a patch batch atomically
+- ``refolio eval import-archive ...`` clean a staged-verification archive into
+                                      a standard eval dataset
+- ``refolio eval run ...``            run a strategy over a dataset and judge it
 
 Exit codes: 0 success, 1 runtime error, 2 usage error.
 """
@@ -13,7 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +24,7 @@ from refolio.core.docling_codec import decode_page
 from refolio.core.errors import RefolioError
 from refolio.core.patches import Patch
 from refolio.core.transaction import apply_patches
+from refolio.service.cli_eval import register_eval_parser
 from refolio.version import __version__
 
 
@@ -110,6 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="all-or-nothing",
         help="batch application mode (default: all-or-nothing)",
     )
+
+    register_eval_parser(sub)
     return parser
 
 
@@ -119,8 +125,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 2
-    handlers = {"version": cmd_version, "inspect": cmd_inspect, "apply": cmd_apply}
-    handler = handlers[args.command]
+    handler: Callable[[argparse.Namespace], int]
+    if args.command == "eval":
+        if getattr(args, "eval_command", None) is None:
+            eval_parser = getattr(args, "_eval_parser", None)
+            if eval_parser is not None:
+                eval_parser.print_help(sys.stderr)
+            return 2
+        handler = args.handler
+    else:
+        handlers = {"version": cmd_version, "inspect": cmd_inspect, "apply": cmd_apply}
+        handler = handlers[args.command]
     try:
         return handler(args)
     except RefolioError as exc:

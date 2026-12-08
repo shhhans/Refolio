@@ -26,12 +26,20 @@ src/refolio/
 ├── strategy/   可变实验面（本切片：接口 + NoOp 骨架，无 LLM 调用）
 │   ├── base.py             RepairStrategy Protocol / StrategyContext
 │   └── noop.py             NoOpStrategy（零补丁、零模型调用的基线）
-├── eval/       只读裁判层（本切片：仅骨架与接口占位）
-│   └── base.py             EvalCase / EvalResult / Scorer Protocol
+├── eval/       只读裁判层（切片 #2：完整评测层）
+│   ├── base.py             EvalCase / EvalResult / Scorer Protocol（骨架）
+│   ├── dataset.py          外部数据集规范 + 加载校验（manifest/source/gold）
+│   ├── leakage.py          防泄漏静态自检（AST 扫描 core/strategy 字面量）
+│   ├── runner.py           评测 runner（候选冻结后才加载 gold 的防作弊时序）
+│   ├── scoring.py          五维质量评分（hard gate + 权重重归一化聚合）
+│   ├── report.py           EvalReport 聚合 + BudgetConstraint/compare_runs
+│   ├── gold_compile.py     r8 人工 reference 树 → gold PageIR 确定性编译
+│   └── import_archive.py   staged-verification 归档清洗导入
 └── service/    接入层
     ├── http_api.py         docling-serve 兼容 HTTP 骨架（解析后端与修复策略注入）
     ├── pipeline.py         decode → strategy → 原子事务 → 审计 的编排
-    └── cli.py              CLI（version / inspect / apply）
+    ├── cli.py              CLI（version / inspect / apply / eval）
+    └── cli_eval.py         CLI（eval import-archive / eval run）
 ```
 
 **依赖单向边界（由单元测试强制卡死）**：`core` 与 `strategy` 严禁导入
@@ -79,7 +87,7 @@ D:/Environments/uv/uv.exe pip install \
 PY=D:/Environments/Miniforge/envs/refolio/python.exe
 $PY -m ruff check .          # lint（含 I/N/UP/B/SIM 等）
 $PY -m mypy src tests        # strict 类型检查（tests 有显式放宽段）
-$PY -m pytest -v             # 90+ tests：编解码/契约/Patch/事务/不变量/边界/服务
+$PY -m pytest -v             # 230+ tests：编解码/契约/Patch/事务/不变量/边界/服务/评测
 ```
 
 ## CLI smoke
@@ -88,6 +96,10 @@ $PY -m pytest -v             # 90+ tests：编解码/契约/Patch/事务/不变�
 $PY -m refolio.service.cli version
 $PY -m refolio.service.cli inspect tests/fixtures/minimal_docling_document.json
 $PY -m refolio.service.cli apply doc.json patches.json -o out.json --mode all-or-nothing
+
+# 切片 #2：评测层（数据集目录在仓库外，绝不提交实测样本）
+$PY -m refolio eval import-archive --archive-dir <archive> --out-dir "$TEMP/refolio-bootstrap-eval"
+$PY -m refolio eval run --dataset-dir "$TEMP/refolio-bootstrap-eval" --strategy noop --output "$TEMP/report.json"
 ```
 
 ## HTTP facade (docling-serve compatible)
@@ -102,7 +114,7 @@ GET  /health
 解析后端（`ParseBackend`）与修复策略（`RepairStrategy`）均为注入接口；
 `NoOpStrategy` 下结果是对解析结果的忠实往返。
 
-## Status: slice #1
+## Status: slice #2
 
 - [x] 四层目录骨架 + 依赖单向边界测试
 - [x] PageIR 双向编解码（单页，往返零损耗）
@@ -110,5 +122,12 @@ GET  /health
 - [x] 硬不变量校验器 + 明确不做文本守恒红线
 - [x] RunConfig（版本化/稳定 hash）+ AuditRecord（含模型遥测槽位）
 - [x] docling-serve 兼容 HTTP 骨架 + CLI 骨架
+- [x] **eval 只读裁判层**：数据集规范、候选冻结后才加载 gold 的防作弊时序、
+      防泄漏静态自检（AST 扫描 core/strategy，Hard Gate）、五维质量评分
+      （body/furniture F1、阅读顺序 LCS、块结构复合分、表格结构、clean_page
+      no-harm）、`EvalReport` 聚合 + `compare_runs` 预算判定（autoresearch
+      复用）
+- [x] **Bootstrap 归档清洗**：r8 人工 reference 树 → gold PageIR 确定性编译，
+      Legacy 字段剔除，`clean_pages: 0` 如实记录，`--clean-source` 干净页导入
+- [x] **`refolio eval` CLI**（console script + `python -m refolio`）
 - [ ] 修复策略（LLM 接入）— 后续切片
-- [ ] 真实评测集与评分器 — 后续切片
