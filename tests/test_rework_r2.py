@@ -107,10 +107,16 @@ def test_collect_audit_secrets_gathers_known_env_vars(monkeypatch: pytest.Monkey
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     secrets = collect_audit_secrets()
     assert FAKE_KEY in secrets
-    # short values are filtered to avoid false-positive redactions
-    monkeypatch.setenv("GEMINI_API_KEY", "abc")
+    # R3: short keys are credentials too — any non-empty value is collected
+    monkeypatch.setenv("GEMINI_API_KEY", "abc12")
     secrets = collect_audit_secrets()
-    assert "abc" not in secrets
+    assert "abc12" in secrets
+    # only empty / whitespace-only values are skipped
+    monkeypatch.setenv("GEMINI_API_KEY", "   ")
+    secrets = collect_audit_secrets()
+    assert "   " not in secrets
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    assert "" not in collect_audit_secrets()
     # custom api_key_env names are collected from params
     monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
     monkeypatch.setenv("MY_CUSTOM_KEY_ENV", FAKE_KEY_B)

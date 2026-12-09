@@ -154,13 +154,20 @@ def resolve_provider(params: Mapping[str, Any]) -> ResolvedProvider | None:
 
 
 def sanitize(text: str, secrets: Mapping[str, str] | tuple[str, ...] | list[str]) -> str:
-    """Redact every known secret value from ``text`` (audit/log hygiene)."""
+    """Redact every known secret value from ``text`` (audit/log hygiene).
+
+    The secret set is deduplicated and applied **longest first** (sorted by
+    ``len`` descending): when a short key is a prefix of a longer key,
+    replacing the short one first would leave the longer key's tail exposed
+    in the text. Every redaction path in the codebase funnels through this
+    single function, so the ordering guarantee holds everywhere.
+    """
     if isinstance(secrets, Mapping):
         values = [v for v in secrets.values() if v]
     else:
         values = [v for v in secrets if v]
     sanitized = text
-    for value in values:
+    for value in sorted(set(values), key=len, reverse=True):
         sanitized = sanitized.replace(value, "***")
     return sanitized
 
@@ -180,10 +187,6 @@ KNOWN_API_KEY_ENV_VARS: tuple[str, ...] = (
     "ARK_AGENT_API_KEY",
 )
 
-#: Secrets shorter than this are ignored by the collector: a very short
-#: value would redact unrelated common words (false positives).
-MIN_AUDIT_SECRET_LEN = 8
-
 
 def collect_audit_secrets(
     params: Mapping[str, Any] | None = None,
@@ -194,7 +197,10 @@ def collect_audit_secrets(
     ``params["api_key_env"]`` (custom provider configurations), and the
     ``params["api_key"]`` value if one was ever passed (defensive: keys
     belong in env vars, but a stray value must still never reach the
-    audit). Empty and too-short values are filtered out.
+    audit). **Any non-empty configured key is collected — including short
+    keys below 8 characters** (a 5-character key is still a credential);
+    only empty or whitespace-only values are skipped. Duplicates collapse
+    and :func:`sanitize` applies the collected set longest-first.
     """
     env_names = list(KNOWN_API_KEY_ENV_VARS)
     if params:
@@ -212,7 +218,9 @@ def collect_audit_secrets(
             values.append(raw_key)
     unique: list[str] = []
     for value in values:
-        if len(value) >= MIN_AUDIT_SECRET_LEN and value not in unique:
+        if not value.strip():
+            continue  # skip empty or whitespace-only values only
+        if value not in unique:
             unique.append(value)
     return tuple(unique)
 
