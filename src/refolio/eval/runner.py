@@ -48,24 +48,19 @@ from refolio.eval.leakage import LeakageReport, run_leakage_check
 from refolio.eval.report import EvalReport, build_report
 from refolio.eval.scoring import PageScore, score_page
 from refolio.strategy.base import RepairStrategy, StrategyContext
-from refolio.strategy.noop import NoOpStrategy
-
-#: Registry of built-in strategies (slice #2: the NoOp baseline only).
-#: Real repair strategies register here in later slices; the registry never
-#: touches gold data — strategies are constructed lazily per run.
-STRATEGY_REGISTRY: dict[str, type] = {"noop": NoOpStrategy}
+from refolio.strategy.registry import UnknownStrategyError, create_strategy
 
 
 def resolve_strategy(name: str) -> RepairStrategy:
-    """Instantiate a registered strategy by name.
+    """Instantiate a registered strategy by name (via the strategy registry).
 
-    Raises :class:`EvalRunError` for unknown strategy names.
+    Raises :class:`EvalRunError` for unknown strategy names, listing every
+    registered strategy.
     """
-    factory = STRATEGY_REGISTRY.get(name)
-    if factory is None:
-        raise EvalRunError(f"unknown strategy {name!r}; registered: {sorted(STRATEGY_REGISTRY)}")
-    strategy: RepairStrategy = factory()
-    return strategy
+    try:
+        return create_strategy(name)
+    except UnknownStrategyError as exc:
+        raise EvalRunError(str(exc)) from exc
 
 
 @dataclass
@@ -118,7 +113,12 @@ def run_strategy_on_case(
     trace.add(f"{case_id}:strategy_start")
     page_ir = decode_page(source_doc)
     telemetry = ModelTelemetry()
-    context = StrategyContext(page_ir=page_ir, run_config=config, telemetry=telemetry)
+    context = StrategyContext(
+        page_ir=page_ir,
+        run_config=config,
+        telemetry=telemetry,
+        page_image_path=case.page_image_path,
+    )
 
     started = time.perf_counter()
     patches = list(strategy.propose_patches(context))
@@ -234,6 +234,7 @@ def run_evaluation(
     strategy_name: str = "noop",
     strategy: RepairStrategy | None = None,
     config: RunConfig | None = None,
+    strategy_params: dict[str, Any] | None = None,
 ) -> tuple[EvalReport, EvalRunTrace]:
     """Run a strategy over a whole dataset and judge every page.
 
@@ -241,13 +242,17 @@ def run_evaluation(
     freezes all candidates (zero gold I/O); phase B then runs the global
     anti-leakage self-check and judges each page against its gold.
 
-    Returns the aggregated :class:`EvalReport` plus the execution trace
-    (used by tests to assert the anti-cheating ordering).
+    ``strategy_params`` seeds ``RunConfig.strategy.params`` when no explicit
+    ``config`` is provided (the CLI's ``--strategy-param`` surface). Returns
+    the aggregated :class:`EvalReport` plus the execution trace (used by
+    tests to assert the anti-cheating ordering).
     """
     if strategy is None:
         strategy = resolve_strategy(strategy_name)
     strategy_label = strategy.name
-    effective_config = config or RunConfig(strategy=StrategySpec(name=strategy_label, params={}))
+    effective_config = config or RunConfig(
+        strategy=StrategySpec(name=strategy_label, params=dict(strategy_params or {}))
+    )
 
     trace = EvalRunTrace()
 
@@ -319,4 +324,5 @@ def _build_audit(
         conflicts=tx.conflicts,
         invariant_report=tx.invariant_report,
         telemetry=telemetry,
+        prompt_version=telemetry.prompt_version,
     )

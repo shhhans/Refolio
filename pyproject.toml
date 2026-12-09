@@ -55,6 +55,7 @@ known-first-party = ["refolio", "tests"]
 "tests/*" = ["E501", "RUF001"]
 # BBox field names l/t/r/b are the fixed DoclingDocument contract (task requirement).
 "src/refolio/core/page_ir.py" = ["E741"]
+"src/refolio/strategy/geometry.py" = ["E741"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -63,6 +63,7 @@ from refolio.core.page_ir import (
     ListItem,
     ListPayload,
     PageIR,
+    PageSize,
     ParagraphPayload,
     ProvEntry,
     RawAnchor,
@@ -128,7 +129,11 @@ def decode_page(source: dict[str, Any] | NodeStore) -> PageIR:
     decoder = _Decoder(store)
     decoder.walk()
     decoder.link_captions_arrays()
-    return PageIR(page_no=store.page_no(), blocks=decoder.blocks)
+    page_size = store.page_size()
+    size_model = (
+        PageSize(width=page_size[0], height=page_size[1]) if page_size is not None else None
+    )
+    return PageIR(page_no=store.page_no(), page_size=size_model, blocks=decoder.blocks)
 
 
 class _Decoder:

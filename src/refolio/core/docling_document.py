@@ -276,6 +276,31 @@ class NodeStore:
         page_no: int = int(next(iter(self.doc["pages"].keys())))
         return page_no
 
+    def page_size(self) -> tuple[float, float] | None:
+        """Physical page ``(width, height)`` from ``pages[...].size``.
+
+        ``None`` when the document carries no usable physical size metadata
+        (consumers must stay conservative — never approximate the page
+        extent from the observed content bounding box).
+        """
+        pages = self.doc.get("pages")
+        if not isinstance(pages, dict) or not pages:
+            return None
+        info = next(iter(pages.values()), None)
+        if not isinstance(info, dict):
+            return None
+        size = info.get("size")
+        if not isinstance(size, dict):
+            return None
+        try:
+            width = float(size["width"])
+            height = float(size["height"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        return (width, height)
+
     # ------------------------------------------------------------------
     # mutation helpers (used by patch ops)
     # ------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
@@ -16,7 +17,14 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 
 class StrategyContext(BaseModel):
-    """Everything a strategy may look at when proposing patches."""
+    """Everything a strategy may look at when proposing patches.
+
+    ``page_image_path`` is an optional read-only pointer to the single-page
+    render (``page.png``) of the page under repair. Strategies may read it
+    (e.g. to build a multimodal model request) but never write it, and it
+    must never carry the gold path: the context is built strictly before any
+    gold read (anti-cheating boundary).
+    """
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
@@ -24,6 +32,9 @@ class StrategyContext(BaseModel):
     run_config: RunConfig
     #: Shared telemetry accumulator; strategies record real model calls here.
     telemetry: ModelTelemetry
+    #: Optional path to the page render; ``None`` when no render exists or
+    #: the runner does not provide one. Read-only by convention.
+    page_image_path: Path | None = None
 
 
 @runtime_checkable

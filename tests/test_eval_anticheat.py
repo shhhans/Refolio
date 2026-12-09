@@ -99,8 +99,10 @@ def test_strategy_context_has_no_gold_field(tmp_path: Path) -> None:
 
 
 def test_strategy_context_model_fields_are_source_only() -> None:
+    # ``page_image_path`` is the slice #3 read-only render pointer (never a
+    # gold path); the context must still carry no gold-shaped field.
     fields = set(StrategyContext.model_fields)
-    assert fields == {"page_ir", "run_config", "telemetry"}
+    assert fields == {"page_ir", "run_config", "telemetry", "page_image_path"}
     assert not any("gold" in name for name in fields)
 
 

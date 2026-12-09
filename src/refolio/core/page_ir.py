@@ -39,6 +39,15 @@ class BBox(BaseModel):
     b: float
 
 
+class PageSize(BaseModel):
+    """Physical page dimensions from the source document ``pages[...].size``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    width: float
+    height: float
+
+
 class ProvEntry(BaseModel):
     """One provenance entry kept verbatim from the source document."""
 
@@ -186,11 +195,19 @@ class IRBlock(BaseModel):
 
 
 class PageIR(BaseModel):
-    """Semantic view of exactly one page."""
+    """Semantic view of exactly one page.
+
+    ``page_size`` carries the physical page dimensions from the source
+    document's ``pages[...].size`` when available; ``None`` means the
+    document has no usable physical size metadata (geometry consumers must
+    then stay conservative and never approximate page edges from the
+    observed content bounding box).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     page_no: int | None = None
+    page_size: PageSize | None = None
     blocks: list[IRBlock] = Field(default_factory=list)
 
     def block(self, block_id: str) -> IRBlock | None:

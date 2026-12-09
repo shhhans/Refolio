@@ -4,7 +4,8 @@ Commands::
 
     refolio eval import-archive --archive-dir DIR --out-dir DIR
                                 [--split bootstrap] [--clean-source PATH]...
-    refolio eval run --dataset-dir DIR [--strategy noop] [--output report.json]
+    refolio eval run --dataset-dir DIR [--strategy noop]
+                     [--strategy-param key=value]... [--output report.json]
 
 Exit codes: 0 success, 1 runtime error, 2 usage error.
 """
@@ -15,6 +16,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from refolio.eval.dataset import load_dataset
 from refolio.eval.errors import EvalRunError
@@ -66,14 +68,34 @@ def _fmt(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
+def _parse_strategy_param(raw: str) -> tuple[str, Any]:
+    """Parse one ``key=value`` strategy param; JSON values keep their type."""
+    key, sep, value = raw.partition("=")
+    if not sep or not key.strip():
+        raise ValueError(f"strategy param {raw!r} must be key=value")
+    try:
+        return key.strip(), json.loads(value)
+    except json.JSONDecodeError:
+        return key.strip(), value
+
+
 def cmd_eval_run(args: argparse.Namespace) -> int:
     try:
         resolve_strategy(args.strategy)
     except EvalRunError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    try:
+        strategy_params = dict(
+            _parse_strategy_param(raw) for raw in getattr(args, "strategy_param", [])
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     dataset = load_dataset(args.dataset_dir)
-    report, trace = run_evaluation(dataset, strategy_name=args.strategy)
+    report, trace = run_evaluation(
+        dataset, strategy_name=args.strategy, strategy_params=strategy_params
+    )
     if args.verbose:
         for event in trace.events:
             print(f"trace: {event}")
@@ -119,7 +141,16 @@ def register_eval_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     run_cmd.add_argument(
         "--strategy",
         default="noop",
-        help="registered repair strategy (default and slice #2 baseline: noop)",
+        help="registered repair strategy (default: noop; slice #3 adds "
+        "rule_baseline, llm_baseline, hybrid_baseline)",
+    )
+    run_cmd.add_argument(
+        "--strategy-param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="strategy parameter override, repeatable (JSON values keep their "
+        "type, e.g. timeout_s=120 or use_vision=false)",
     )
     run_cmd.add_argument("--output", help="write the full JSON evaluation report here")
     run_cmd.add_argument(
