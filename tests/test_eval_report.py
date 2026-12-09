@@ -237,3 +237,224 @@ def test_run_evaluation_unknown_strategy(tmp_path: Path) -> None:
     dataset = load_dataset(root)
     with pytest.raises(EvalRunError, match="unknown strategy"):
         run_evaluation(dataset, strategy_name="llm-magic")
+
+
+# ----------------------------------------------------------------------
+# deterministic_view (issue #5 #4: timing surface vs comparable surface)
+# ----------------------------------------------------------------------
+def test_deterministic_view_excludes_timing_surface() -> None:
+    report = _report([_page("a", 0.7), _page("b", 0.4)])
+    view = report.deterministic_view()
+    assert "timings" not in view
+    assert all("latency_ms" not in page for page in view["per_page"])
+    # everything else is unchanged
+    full = report.model_dump(mode="json", exclude={"timings"})
+    assert view["quality_score"] == full["quality_score"]
+    assert view["strategy"] == full["strategy"]
+    assert len(view["per_page"]) == len(full["per_page"])
+
+
+def test_deterministic_view_deep_equal_despite_latency_noise() -> None:
+    """Two runs over identical inputs differ ONLY in the timing surface."""
+    first = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="noop",
+        clean_pages=0,
+        per_page=[_page("a", 0.7, ), _page("b", 0.4)],
+        leakage_check=LeakageReport(passed=True, scanned_files=["a.py"]),
+        total_input_tokens=0,
+        total_output_tokens=0,
+    )
+    slow_second = _page("a", 0.7)
+    slow_second.latency_ms = 999.0
+    slow_b = _page("b", 0.4)
+    slow_b.latency_ms = 12.5
+    second = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="noop",
+        clean_pages=0,
+        per_page=[slow_second, slow_b],
+        leakage_check=LeakageReport(passed=True, scanned_files=["a.py"]),
+        total_input_tokens=0,
+        total_output_tokens=0,
+    )
+    assert first.deterministic_view() == second.deterministic_view()
+    # ...while the full serializations do differ on the timing surface
+    assert first.model_dump() != second.model_dump()
+
+
+def test_deterministic_view_deep_equal_across_two_real_runs(tmp_path: Path) -> None:
+    root = make_eval_dataset(tmp_path)
+    dataset = load_dataset(root)
+    report_one, _t1 = run_evaluation(dataset, strategy_name="noop")
+    report_two, _t2 = run_evaluation(dataset, strategy_name="noop")
+    assert report_one.deterministic_view() == report_two.deterministic_view()
+    # the deterministic view survives a JSON round-trip unchanged
+    import json
+
+    revived = json.loads(json.dumps(report_one.deterministic_view()))
+    assert revived == report_two.deterministic_view()
+
+
+def test_mean_latency_property_reads_timings() -> None:
+    report = _report([_page("a", 1.0)])
+    assert report.mean_latency_ms == 0.0
+    report.timings.mean_latency_ms = 12.5
+    assert report.mean_latency_ms == 12.5
+    # the property is not serialized (no duplicated field)
+    assert "mean_latency_ms" not in report.model_dump()
+
+
+# ----------------------------------------------------------------------
+# cost pricing (issue #5 #4: fail-closed pricing semantics)
+# ----------------------------------------------------------------------
+def test_pricing_zero_tokens_costs_exactly_zero() -> None:
+    report = _report([_page("a", 1.0)])
+    assert report.total_tokens == 0
+    assert report.est_cost_usd == 0.0
+    assert report.pricing_configured is True
+
+
+def test_pricing_priced_run_computes_estimate() -> None:
+    from refolio.core.run_config import ModelPricing
+
+    pricing = ModelPricing(prompt_usd_per_1m=1.0, completion_usd_per_1m=2.0)
+    report = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="llm_baseline",
+        clean_pages=0,
+        per_page=[_page("a", 0.9, tokens=1_000_000)],
+        leakage_check=LeakageReport(passed=True),
+        total_input_tokens=1_000_000,
+        total_output_tokens=500_000,
+        pricing=pricing,
+    )
+    assert report.total_tokens == 1_500_000
+    assert report.est_cost_usd == pytest.approx(1.0 + 1.0)  # 1M*1.0 + 0.5M*2.0 / 1e6
+    assert report.pricing_configured is True
+
+
+def test_pricing_unpriced_tokens_give_none_never_zero() -> None:
+    report = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="llm_baseline",
+        clean_pages=0,
+        per_page=[_page("a", 0.9, tokens=42_000)],
+        leakage_check=LeakageReport(passed=True),
+        total_input_tokens=42_000,
+        total_output_tokens=0,
+    )
+    assert report.pricing_configured is False
+    assert report.est_cost_usd is None
+    assert any("pricing not configured" in line for line in report.summary_lines())
+
+
+def test_pricing_partial_table_is_not_configured() -> None:
+    from refolio.core.run_config import ModelPricing
+
+    partial = ModelPricing(prompt_usd_per_1m=1.0)
+    report = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="llm_baseline",
+        clean_pages=0,
+        per_page=[_page("a", 0.9, tokens=10)],
+        leakage_check=LeakageReport(passed=True),
+        total_input_tokens=10,
+        total_output_tokens=0,
+        pricing=partial,
+    )
+    assert report.pricing_configured is False
+    assert report.est_cost_usd is None
+
+
+def test_compare_runs_fail_closed_on_unpriced_tokens() -> None:
+    """max_cost_usd + real consumption + missing pricing => revert with an
+    explicit pricing-not-configured reason (never a silent pass)."""
+    from refolio.core.run_config import ModelPricing
+
+    baseline = _report([_page("a", 0.5)])
+    candidate = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="llm_baseline",
+        clean_pages=0,
+        per_page=[_page("a", 0.9, tokens=8_000)],
+        leakage_check=LeakageReport(passed=True),
+        total_input_tokens=8_000,
+        total_output_tokens=0,
+    )
+    result = compare_runs(baseline, candidate, BudgetConstraint(max_cost_usd=0.01))
+    assert result.decision == "revert"
+    assert result.cost_delta_usd is None
+    assert any("pricing is not configured" in r for r in result.reasons)
+    # with a pricing table the same budget is enforceable normally
+    priced = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="llm_baseline",
+        clean_pages=0,
+        per_page=[_page("a", 0.9, tokens=8_000)],
+        leakage_check=LeakageReport(passed=True),
+        total_input_tokens=8_000,
+        total_output_tokens=0,
+        pricing=ModelPricing(prompt_usd_per_1m=0.5, completion_usd_per_1m=1.5),
+    )
+    assert priced.est_cost_usd == pytest.approx(8_000 * 0.5 / 1_000_000)
+    assert compare_runs(baseline, priced, BudgetConstraint(max_cost_usd=0.01)).decision == "keep"
+
+
+def test_compare_runs_cost_budget_enforced_when_priced() -> None:
+    from refolio.core.run_config import ModelPricing
+
+    costly = build_report(
+        dataset_dir="ds",
+        split="dev",
+        strategy="llm_baseline",
+        clean_pages=0,
+        per_page=[_page("a", 0.9, tokens=2_000_000)],
+        leakage_check=LeakageReport(passed=True),
+        total_input_tokens=2_000_000,
+        total_output_tokens=0,
+        pricing=ModelPricing(prompt_usd_per_1m=1.0, completion_usd_per_1m=1.0),
+    )
+    result = compare_runs(_report([_page("a", 0.5)]), costly, BudgetConstraint(max_cost_usd=1.0))
+    assert result.decision == "revert"
+    assert any("max_cost_usd" in r for r in result.reasons)
+    assert result.cost_delta_usd is not None
+
+
+def test_compare_runs_token_and_request_budgets() -> None:
+    spendy = _report([_page("a", 0.9, tokens=500)])
+    result = compare_runs(_report([_page("a", 0.5)]), spendy, BudgetConstraint(max_total_tokens=100))
+    assert result.decision == "revert"
+    assert any("max_total_tokens" in r for r in result.reasons)
+    requesty = _report([_page("a", 0.9)])
+    requesty.total_model_requests = 12
+    result = compare_runs(
+        _report([_page("a", 0.5)]), requesty, BudgetConstraint(max_model_requests=5)
+    )
+    assert result.decision == "revert"
+    assert any("max_model_requests" in r for r in result.reasons)
+
+
+
+
+def test_decide_candidate_from_ledger_scalars() -> None:
+    """The autoresearch loop decides from the best keep row's scalars."""
+    from refolio.eval.report import decide_candidate
+
+    candidate = _report([_page("a", 0.62)])
+    keep = decide_candidate(
+        candidate, budget=BudgetConstraint(min_quality_gain=0.001), baseline_quality=0.60
+    )
+    assert keep.decision == "keep"
+    assert keep.quality_delta == pytest.approx(0.02)
+    revert = decide_candidate(
+        candidate, budget=BudgetConstraint(min_quality_gain=0.001), baseline_quality=0.65
+    )
+    assert revert.decision == "revert"

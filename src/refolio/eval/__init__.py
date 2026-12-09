@@ -25,18 +25,37 @@ from refolio.eval.dataset import (
     EvalCaseSpec,
     EvalDataset,
     load_dataset,
+    parse_manifest,
     write_dataset,
 )
+from refolio.eval.dataset_edit import AddCaseSummary, add_case
+from refolio.eval.dataset_lock import DatasetLock, freeze_dataset, verify_dataset_lock
 from refolio.eval.errors import ArchiveImportError, DatasetError, EvalError, EvalRunError
-from refolio.eval.leakage import LeakageHit, LeakageReport, run_leakage_check
-from refolio.eval.report import BudgetConstraint, EvalReport, RunComparison, compare_runs
+from refolio.eval.leakage import (
+    DATASET_FILENAME_NEEDLES,
+    LeakageHit,
+    LeakageReport,
+    run_leakage_check,
+)
+from refolio.eval.report import (
+    BudgetConstraint,
+    EvalReport,
+    EvalReportTimings,
+    RunComparison,
+    build_report,
+    compare_runs,
+    decide_candidate,
+)
 from refolio.eval.runner import EvalRunTrace, run_evaluation
 from refolio.eval.scoring import PageScore, score_page
 
 __all__ = [
+    "DATASET_FILENAME_NEEDLES",
+    "AddCaseSummary",
     "ArchiveImportError",
     "BudgetConstraint",
     "DatasetError",
+    "DatasetLock",
     "DatasetManifest",
     "DatasetSplit",
     "EvalCase",
@@ -44,16 +63,23 @@ __all__ = [
     "EvalDataset",
     "EvalError",
     "EvalReport",
+    "EvalReportTimings",
     "EvalRunError",
     "EvalRunTrace",
     "LeakageHit",
     "LeakageReport",
     "PageScore",
     "RunComparison",
+    "add_case",
+    "build_report",
     "compare_runs",
+    "decide_candidate",
+    "freeze_dataset",
     "load_dataset",
+    "parse_manifest",
     "run_evaluation",
     "run_leakage_check",
     "score_page",
+    "verify_dataset_lock",
     "write_dataset",
 ]

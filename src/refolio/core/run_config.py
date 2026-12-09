@@ -36,6 +36,25 @@ class ModelBudget(BaseModel):
     max_output_tokens: int | None = None
 
 
+class ModelPricing(BaseModel):
+    """Model unit-price table used to estimate run cost (USD per 1M tokens).
+
+    Cost estimation is fail-closed: a report may only attach a non-zero
+    cost estimate when BOTH unit prices are configured. Runs without model
+    consumption (``total_tokens == 0``) cost exactly ``0.0`` regardless.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_usd_per_1m: float | None = None
+    completion_usd_per_1m: float | None = None
+
+    @property
+    def is_configured(self) -> bool:
+        """True when both unit prices are present (cost becomes computable)."""
+        return self.prompt_usd_per_1m is not None and self.completion_usd_per_1m is not None
+
+
 class InvariantOptions(BaseModel):
     """Toggle switches for the hard invariant checks (immutability is not
     optional: the transaction enforces it structurally)."""
@@ -56,6 +75,10 @@ class RunConfig(BaseModel):
     config_version: str = CONFIG_VERSION
     strategy: StrategySpec
     model_budget: ModelBudget | None = None
+    #: Unit-price table for cost estimation (USD per 1M tokens); ``None``
+    #: means unpriced — reports then carry ``est_cost_usd=None`` whenever
+    #: real tokens were consumed (fail-closed, never a misleading 0.0).
+    model_pricing: ModelPricing | None = None
     invariants: InvariantOptions = Field(default_factory=InvariantOptions)
     notes: str | None = None
 

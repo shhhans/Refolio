@@ -14,12 +14,20 @@ Mechanism:
    source ``DoclingDocument`` (node ``text`` / ``orig``). Generic Docling
    schema tokens and resource URIs are excluded, so normal code is never
    flagged (zero false positives on the real source tree, asserted by tests).
-2. AST-scan every ``*.py`` file under ``src/refolio/core/`` and
+2. Merge the structural dataset-filename needles
+   (:data:`DATASET_FILENAME_NEEDLES`) into the needle set: a scanned module
+   that mentions ``gold.page_ir.json`` / ``source.docling.json`` /
+   ``manifest.json`` / ``dataset.lock.json`` could read gold answers straight
+   from the dataset directory by name, so every occurrence is a hit. (The
+   ``page.png`` render is deliberately not a needle — it is a legitimate
+   strategy-facing artifact handed over via ``StrategyContext``.)
+3. AST-scan every ``*.py`` file under ``src/refolio/core/`` and
    ``src/refolio/strategy/`` for string literals (plain constants, docstrings
-   and f-string constant fragments) that contain any dataset literal.
-3. Any hit is a hard failure: the report lists source file, line number,
-   ``case_id`` and the matched fragment, and the evaluation runner marks
-   every page's hard gate as failed.
+   and f-string constant fragments) that contain any needle.
+4. Any hit is a hard failure: the report lists source file, line number,
+   ``case_id`` and the matched fragment, and the evaluation runner merges
+   every per-hit detail line into every page's ``hard_gate_failures`` (and
+   the CLI prints them verbatim).
 
 The scan is read-only and deterministic (sorted inputs, stable ordering).
 """
@@ -54,6 +62,25 @@ SCHEMA_IGNORED_LITERALS = frozenset(
         "application/pdf",
     }
 )
+
+#: Structural dataset filenames. A scanned module that mentions them could
+#: read gold answers straight from the dataset directory by name (the
+#: "read-gold-by-filename" bypass), so every occurrence is a hard failure.
+#: These needles bypass the length filter (filenames are short but
+#: unambiguous) and are merged into the needle set by
+#: :func:`run_leakage_check` regardless of dataset content. ``page.png`` is
+#: deliberately NOT a needle: the single-page render is a legitimate
+#: strategy-facing artifact handed over via ``StrategyContext``.
+DATASET_FILENAME_NEEDLES: tuple[str, ...] = (
+    "gold.page_ir.json",
+    "source.docling.json",
+    "manifest.json",
+    "dataset.lock.json",
+)
+
+#: Synthetic case id recorded on filename-needle hits (no single case owns
+#: a dataset filename).
+DATASET_FILENAME_CASE_ID = "(dataset-filename)"
 
 #: Truncation for reported fragments (keeps reports readable).
 _FRAGMENT_PREVIEW_LEN = 80
@@ -136,6 +163,15 @@ def _iter_source_document_texts(doc: dict[str, Any]) -> list[str]:
                     if isinstance(cell, dict) and isinstance(cell.get("text"), str):
                         out.append(cell["text"])
     return out
+
+
+def dataset_filename_literals() -> dict[str, str]:
+    """Structural filename needles (see :data:`DATASET_FILENAME_NEEDLES`).
+
+    Returned in the same ``needle -> case_id`` shape as
+    :func:`collect_dataset_literals` so the scanner treats them uniformly.
+    """
+    return dict.fromkeys(DATASET_FILENAME_NEEDLES, DATASET_FILENAME_CASE_ID)
 
 
 def collect_dataset_literals(dataset: EvalDataset) -> dict[str, str]:
@@ -229,7 +265,10 @@ def scan_source_trees(
 
 
 def run_leakage_check(dataset: EvalDataset) -> LeakageReport:
-    """Full self-check: extract dataset literals, scan the real core and
-    strategy trees. Global failure fails every page's hard gate."""
+    """Full self-check: extract dataset literals, merge the structural
+    filename needles, scan the real core and strategy trees. Global failure
+    fails every page's hard gate."""
     literals = collect_dataset_literals(dataset)
+    for name, case_id in dataset_filename_literals().items():
+        literals.setdefault(name, case_id)
     return scan_source_trees(literals)
