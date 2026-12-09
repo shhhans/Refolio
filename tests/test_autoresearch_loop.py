@@ -1093,4 +1093,6 @@ def test_symlinked_ledger_into_protected_dir_is_blocked(tmp_path: Path) -> None:
         pytest.skip("symlink creation unavailable on this host")
     result = check_surface(repo, "HEAD", exempt_ledger=link)
     assert not result.allowed
-    assert result.violations == ("src/refolio/eval/sneaky.tsv",)
+    # BOTH are violations: the symlink itself resolves into a protected dir
+    # (no exemption), and its protected-dir target is an untracked file
+    assert set(result.violations) == {"results.tsv", "src/refolio/eval/sneaky.tsv"}
