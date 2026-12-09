@@ -100,12 +100,18 @@ def _detect_renderer_uncached() -> PageRenderer | None:
 
 
 def detect_renderer(*, use_cache: bool = True) -> PageRenderer | None:
-    """Return the locally available renderer, or ``None`` when none exists."""
+    """Return the locally available renderer, or ``None`` when none exists.
+
+    ``use_cache=False`` performs a fresh probe **without touching the
+    cache** — probing must never change what a later cached call resolves.
+    """
     global _cached_renderer, _cache_resolved
-    if use_cache and _cache_resolved:
+    if not use_cache:
+        return _detect_renderer_uncached()
+    if _cache_resolved:
         return _cached_renderer
     with _detect_lock:
-        if use_cache and _cache_resolved:
+        if _cache_resolved:
             return _cached_renderer
         renderer = _detect_renderer_uncached()
         _cached_renderer = renderer

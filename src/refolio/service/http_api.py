@@ -32,6 +32,7 @@ and the repair strategy are injected; this layer holds no inference logic.
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -42,8 +43,9 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
-from refolio.core.audit import Conflict
+from refolio.core.audit import Conflict, ModelTelemetry
 from refolio.core.errors import RefolioError
+from refolio.core.hashing import sha256_of_json
 from refolio.core.run_config import RunConfig, StrategySpec
 from refolio.service.backends import (
     TASK_STATUSES,
@@ -95,10 +97,11 @@ class TaskStore:
 
     Memory safety policy: finished tasks expire after ``task_ttl_seconds``
     (checked on access and on each submit). When ``max_tasks`` entries would
-    be exceeded, the store evicts expired tasks, then finished tasks (oldest
-    first), then queued (``pending``) tasks (oldest first). Tasks already
-    running (``started``) are never evicted; a submit that finds no evictable
-    task fails fast with :class:`TaskStoreFullError` (mapped to HTTP 503).
+    be exceeded, the store evicts expired tasks first, then finished tasks
+    (oldest first). **Active tasks — both ``pending`` and ``started`` — are
+    never evicted**: a submit that finds no evictable task fails fast with
+    :class:`TaskStoreFullError` (mapped to HTTP 503), so an already accepted
+    task can always be polled to completion and never silently 404s.
     """
 
     def __init__(
@@ -116,7 +119,7 @@ class TaskStore:
         self._task_ttl_seconds = task_ttl_seconds
         self._now = now if now is not None else time.monotonic
         self._tasks: dict[str, _Task] = {}
-        self._lock = __import__("threading").Lock()
+        self._lock = threading.Lock()
 
     def create(self) -> _Task:
         task = _Task(task_id=uuid.uuid4().hex, created_at=self._now())
@@ -160,13 +163,13 @@ class TaskStore:
             del self._tasks[task_id]
 
     def _evict_over_capacity(self) -> None:
+        """Evict only expired or finished tasks; active tasks are protected."""
         while len(self._tasks) >= self._max_tasks:
-            victim = self._oldest(lambda t: t.finished_at is not None) or self._oldest(
-                lambda t: t.status == "pending"
-            )
+            victim = self._oldest(lambda t: t.finished_at is not None)
             if victim is None:
                 raise TaskStoreFullError(
-                    f"task store full ({self._max_tasks} tasks, all active)"
+                    f"task store full ({self._max_tasks} tasks; "
+                    "no expired or finished task to evict, active tasks are protected)"
                 )
             del self._tasks[victim]
 
@@ -256,15 +259,33 @@ def create_app(
     def _fallback_from_exception(
         task: _Task, source_doc: dict[str, Any], exc: Exception, notes: list[str]
     ) -> None:
+        """Fallback audit for a repair-stage exception.
+
+        Same shape as the invariant-rejection fallback (a full AuditRecord
+        dump plus ``fallback_to_source``/``fallback_reason``): hashes are
+        computed from the fallback output (the source document) and
+        ``invariant_report`` is ``None`` because the repair aborted before
+        the invariants ever ran — nothing is fabricated.
+        """
+        telemetry = ModelTelemetry(strategy_notes=list(notes))
         _fallback_success(
             task,
             source_doc,
             {
                 "run_id": uuid.uuid4().hex,
+                "config_version": active_config.config_version,
+                "config_hash": active_config.config_hash(),
+                "input_hash": sha256_of_json(source_doc),
+                "output_hash": sha256_of_json(source_doc),
                 "accepted": False,
+                "applied_patches": [],
+                "rejected_patches": [],
+                "conflicts": [],
+                "invariant_report": None,
+                "telemetry": telemetry.model_dump(mode="json"),
+                "prompt_version": None,
                 "fallback_to_source": True,
                 "fallback_reason": sanitize_error_text(f"{type(exc).__name__}: {exc}"),
-                "notes": list(notes),
             },
         )
 
@@ -319,6 +340,8 @@ def create_app(
                     config=active_config,
                     page_image_path=page_image,
                 )
+            # the finish stage itself must never strand the task in `started`
+            _finish_repair(task, source_doc, result, notes)
         except RefolioError as exc:
             if fallback_to_source_on_repair_error:
                 _fallback_from_exception(task, source_doc, exc, notes)
@@ -331,7 +354,6 @@ def create_app(
             else:
                 _fail(task, "internal", str(exc))
             return
-        _finish_repair(task, source_doc, result, notes)
 
     @app.get("/health")
     def health() -> dict[str, Any]:

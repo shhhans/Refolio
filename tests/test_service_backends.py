@@ -25,6 +25,7 @@ from refolio.service.backends import (
     UpstreamConnectionError,
     UpstreamDoclingServeBackend,
     UpstreamInvalidResponseError,
+    UpstreamInvalidURLError,
     UpstreamRequestError,
     UpstreamTaskFailureError,
     UpstreamTimeoutError,
@@ -298,6 +299,35 @@ def test_error_body_snippet_is_sanitized() -> None:
     assert "Bearer ***" in str(exc_info.value)
 
 
+def test_invalid_upstream_url_classified_and_sanitized() -> None:
+    """A malformed URL/port raises UpstreamInvalidURLError with redacted userinfo."""
+
+    def handler(_: httpx.Request) -> httpx.Response:  # pragma: no cover — never reached
+        raise AssertionError("request should never reach a handler")
+
+    backend = _make_backend(handler, base_url="http://user:secret@upstream.test:notaport")
+    with pytest.raises(UpstreamInvalidURLError) as exc_info:
+        backend.convert(b"%PDF-1.4 page", "page.pdf")
+    message = str(exc_info.value)
+    assert "secret" not in message
+    assert "user:" not in message
+    assert "upstream.test" in message
+    assert "***" in message
+
+
+def test_invalid_upstream_url_sanitizes_ipv6_form() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:  # pragma: no cover — never reached
+        raise AssertionError("request should never reach a handler")
+
+    backend = _make_backend(handler, base_url="http://alice:pw123@[::1:notaport")
+    with pytest.raises(UpstreamInvalidURLError) as exc_info:
+        backend.convert(b"%PDF-1.4 page", "page.pdf")
+    message = str(exc_info.value)
+    assert "pw123" not in message
+    assert "alice" not in message
+    assert "***" in message
+
+
 def test_sanitize_error_text_structural_redactions() -> None:
     sanitized = sanitize_error_text(
         "POST https://user:pw@host.example/x?api_key=abc123&ok=1 with token=tok9 failing"
@@ -356,8 +386,10 @@ class FakeDocumentConverter:
         FakeDocumentConverter.constructed.append(self)
 
     def convert(self, path: str) -> Any:
+        """Record the conversion (the temp PDF stays on disk; the backend's
+        ``finally`` is what must delete it — the fake must not clean up)."""
         FakeDocumentConverter.converted.append(path)
-        FakeDocumentConverter.payload_by_path[path] = _last_written_payload(path)
+        FakeDocumentConverter.payload_by_path[path] = _read_payload(path)
         if FakeDocumentConverter.behavior is not None:
             return FakeDocumentConverter.behavior(path)
         return SimpleNamespace(
@@ -366,13 +398,9 @@ class FakeDocumentConverter:
         )
 
 
-def _last_written_payload(path: str) -> bytes:
-    import os
-
+def _read_payload(path: str) -> bytes:
     with open(path, "rb") as fh:
-        payload = fh.read()
-    os.unlink(path)  # behave like a transient file for cleanup assertions
-    return payload
+        return fh.read()
 
 
 def _block_docling_imports(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -422,7 +450,8 @@ def test_local_backend_success_and_temp_cleanup(fake_docling: None) -> None:
     assert len(FakeDocumentConverter.converted) == 1
     converted_path = FakeDocumentConverter.converted[0]
     assert FakeDocumentConverter.payload_by_path[converted_path] == b"%PDF-1.4 page bytes"
-    # the temp .pdf file was written and reliably removed afterwards
+    # the temp .pdf existed while the converter ran and the backend's finally
+    # (not the fake) removed it afterwards
     assert not Path(converted_path).exists()
 
 
@@ -444,13 +473,15 @@ def test_local_backend_temp_cleanup_on_exception(fake_docling: None) -> None:
     assert not Path(converted_path).exists()
 
 
-def test_local_backend_conversion_status_failure(fake_docling: None) -> None:
+def test_local_backend_temp_cleanup_on_status_failure(fake_docling: None) -> None:
     FakeDocumentConverter.behavior = lambda _path: SimpleNamespace(
         status=FakeConversionStatus.FAILURE, document=None
     )
     backend = LocalDoclingBackend()
     with pytest.raises(LocalDoclingConversionError, match="FAILURE"):
         backend.convert(b"%PDF-1.4 page", "page.pdf")
+    converted_path = FakeDocumentConverter.converted[0]
+    assert not Path(converted_path).exists()
 
 
 def test_local_backend_missing_docling_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:

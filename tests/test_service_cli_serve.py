@@ -176,7 +176,6 @@ def test_serve_subcommand_registered() -> None:
     assert args.command == "serve"
     assert args.host == "0.0.0.0"
     assert args.port == 5099
-    assert hasattr(args, "_serve_parser")
 
 
 def test_serve_help_lists_flags(capsys: pytest.CaptureFixture[str]) -> None:

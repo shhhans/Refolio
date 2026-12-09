@@ -68,6 +68,10 @@ class UpstreamRequestError(UpstreamParseError):
     """The upstream service answered with a non-2xx HTTP status."""
 
 
+class UpstreamInvalidURLError(UpstreamParseError):
+    """The configured upstream base URL/port is malformed (httpx.InvalidURL)."""
+
+
 class UpstreamInvalidResponseError(UpstreamParseError):
     """The upstream service returned a malformed response body."""
 
@@ -220,22 +224,37 @@ class UpstreamDoclingServeBackend:
         return self._fetch_result(task_id)
 
     # -- wire steps -----------------------------------------------------
-    def _submit(self, payload: bytes, filename: str) -> str:
-        url = f"{self._base_url}/v1/convert/file/async"
+    def _request(self, method: str, url: str, *, context: str, **kwargs: Any) -> httpx.Response:
+        """One upstream request with the full error classification + redaction.
+
+        ``httpx.InvalidURL`` is not an ``httpx.HTTPError`` subclass but can
+        carry the configured URL (userinfo included) in the raise path, so it
+        is caught alongside it and sanitized before it can surface.
+        """
         try:
-            response = self._client.post(
-                url,
-                files={"files": (filename, payload, "application/pdf")},
-                data={"to_formats": "json", "image_export_mode": "embedded"},
-            )
+            return self._client.request(method, url, **kwargs)
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(
-                self._sanitize(f"upstream submit timed out: {exc}")
+                self._sanitize(f"upstream {context} timed out: {exc}")
+            ) from exc
+        except httpx.InvalidURL as exc:
+            raise UpstreamInvalidURLError(
+                self._sanitize(f"invalid upstream URL {self._base_url!r}: {exc}")
             ) from exc
         except httpx.HTTPError as exc:
             raise UpstreamConnectionError(
-                self._sanitize(f"upstream unreachable (submit): {exc}")
+                self._sanitize(f"upstream unreachable ({context}): {exc}")
             ) from exc
+
+    def _submit(self, payload: bytes, filename: str) -> str:
+        url = f"{self._base_url}/v1/convert/file/async"
+        response = self._request(
+            "POST",
+            url,
+            context="submit",
+            files={"files": (filename, payload, "application/pdf")},
+            data={"to_formats": "json", "image_export_mode": "embedded"},
+        )
         if response.status_code >= 400:
             raise UpstreamRequestError(
                 self._sanitize(
@@ -258,16 +277,7 @@ class UpstreamDoclingServeBackend:
                 raise UpstreamTimeoutError(
                     f"upstream parse timed out after {self._poll_timeout_seconds:g}s"
                 )
-            try:
-                response = self._client.get(poll_url)
-            except httpx.TimeoutException as exc:
-                raise UpstreamTimeoutError(
-                    self._sanitize(f"upstream status poll timed out: {exc}")
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise UpstreamConnectionError(
-                    self._sanitize(f"upstream unreachable (status poll): {exc}")
-                ) from exc
+            response = self._request("GET", poll_url, context="status poll")
             if response.status_code >= 400:
                 raise UpstreamRequestError(
                     self._sanitize(
@@ -292,16 +302,7 @@ class UpstreamDoclingServeBackend:
 
     def _fetch_result(self, task_id: str) -> dict[str, Any]:
         url = f"{self._base_url}/v1/result/{task_id}"
-        try:
-            response = self._client.get(url)
-        except httpx.TimeoutException as exc:
-            raise UpstreamTimeoutError(
-                self._sanitize(f"upstream result fetch timed out: {exc}")
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise UpstreamConnectionError(
-                self._sanitize(f"upstream unreachable (result fetch): {exc}")
-            ) from exc
+        response = self._request("GET", url, context="result fetch")
         if response.status_code >= 400:
             raise UpstreamRequestError(
                 self._sanitize(

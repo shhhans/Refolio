@@ -102,7 +102,6 @@ def register_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParse
         help="return the source document when repair fails instead of failing the task "
         "(env: REFOLIO_FALLBACK_ON_REPAIR_ERROR)",
     )
-    serve.set_defaults(_serve_parser=serve)
 
 
 def _resolve_int(

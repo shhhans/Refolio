@@ -226,6 +226,18 @@ def test_detection_cache_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_renderer_cache()
 
 
+def test_uncached_detection_has_no_cache_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_renderer_cache()
+    _install_fake_pypdfium2(monkeypatch)
+    primed = detect_renderer()
+    assert isinstance(primed, Pypdfium2Renderer)
+    # a fresh probe that resolves differently must not disturb the cache
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    assert detect_renderer(use_cache=False) is None
+    assert detect_renderer() is primed  # cache untouched by the uncached probe
+    clear_renderer_cache()
+
+
 def test_pypdfium2_render_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pypdfium2 implementation drives the fake module's full render path."""
     _install_fake_pypdfium2(monkeypatch)
