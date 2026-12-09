@@ -43,6 +43,11 @@ DECISION_HOLDOUT_PASS = "holdout_pass"
 DECISION_HOLDOUT_FAIL = "holdout_fail"
 
 
+LEDGER_DECISIONS: frozenset[str] = frozenset(
+    {DECISION_KEEP, DECISION_REVERT, DECISION_HOLDOUT_PASS, DECISION_HOLDOUT_FAIL}
+)
+
+
 @dataclass(frozen=True)
 class LedgerRow:
     """One experiment record (types as written; TSV is the storage format)."""
@@ -120,6 +125,11 @@ def read_ledger(path: str | Path) -> list[LedgerRow]:
             raise LedgerError(
                 f"ledger {path} line {number}: expected {len(LEDGER_COLUMNS)} tab-separated "
                 f"fields, found {len(fields)}"
+            )
+        if fields[4] not in LEDGER_DECISIONS:
+            raise LedgerError(
+                f"ledger {path} line {number}: unknown decision {fields[4]!r} "
+                f"(must be one of {sorted(LEDGER_DECISIONS)})"
             )
         try:
             rows.append(

@@ -215,6 +215,14 @@ def run_experiment(
         )
     ledger = Path(ledger_path)
     rows = read_ledger(ledger)
+    # ledger hygiene: a Dev ledger must never contain holdout rows (mixing
+    # the two breaks the holdout discipline the loop is built to enforce)
+    holdout_rows = [r.exp_id for r in rows if r.split == "holdout"]
+    if holdout_rows:
+        raise ExperimentError(
+            f"ledger {ledger} already contains holdout-split rows ({', '.join(holdout_rows)}); "
+            "Dev eval and holdout verification must use separate ledgers"
+        )
     base_quality = best_keep_quality(rows)
 
     # ---- surface guard first: violations are judged before any eval runs --
@@ -232,7 +240,10 @@ def run_experiment(
                 hard_gate_pass_rate=0.0,
                 mean_latency_ms=0.0,
                 total_tokens=0,
-                est_cost_usd=None,
+                # zero consumption: the cost is exactly 0.0, never an
+                # ambiguous empty cell (which is reserved for real token
+                # consumption without configured pricing)
+                est_cost_usd=0.0,
                 total_model_requests=0,
                 reason=guard.reason,
             )
@@ -314,6 +325,15 @@ def verify_holdout(
     rows: list[LedgerRow] = []
     if ledger.is_file():
         rows = read_ledger(ledger)
+        # ledger hygiene: a holdout ledger must never contain non-holdout
+        # rows (fail-closed against accidentally passing the Dev ledger)
+        dev_rows = [r.exp_id for r in rows if r.split != "holdout"]
+        if dev_rows:
+            raise ExperimentError(
+                f"ledger {ledger} already contains non-holdout-split rows "
+                f"({', '.join(dev_rows)}); Dev eval and holdout verification must "
+                "use separate ledgers"
+            )
     else:
         init_ledger(ledger)
     row = _row_from_report(

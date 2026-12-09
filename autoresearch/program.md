@@ -84,7 +84,8 @@
 - **严禁**修改评分权重/维度定义来抬高某个策略（裁判面冻结，见第 2 节）；
 - **严禁**把 Holdout 当 Dev 用：`autoresearch eval` 对 `split=holdout` 直接拒绝；
 - **严禁**绕过账本：所有实验轮次（包括失败与被拒轮次）必须入账；
-- **严禁**伪造 token/成本数据：未配置模型定价时 `est_cost_usd` 必须为空（fail-closed），不许写 0.0。
+- **严禁**伪造 token/成本数据：有真实 token 消耗但未配置模型定价时 `est_cost_usd` 必须为空
+  （fail-closed，不许写 0.0）；零消耗（含被 Surface Guard 拒绝、未运行评测的早退行）成本恒为 `0.0`。
 
 ## 5. 账本 Schema（results.tsv，13 列，Tab 分隔）
 
@@ -94,7 +95,8 @@
 
 - `exp-000` 固定为基线（`init` 写入）；此后每轮顺序编号；
 - `decision ∈ {keep, revert, holdout_pass, holdout_fail}`；
-- `est_cost_usd` 为空 ⇔ 有真实 token 消耗但未配置定价；
+- `est_cost_usd`：零消耗（`total_tokens == 0`，含被 Guard 拒绝未跑评测的早退行）恒为 `0.0`；
+  空列 ⇔ 有真实 token 消耗但未配置定价（fail-closed，绝不写误导性 0.0）；
 - Dev 账本与 Holdout 账本分开（`--ledger` 指向不同文件），互不混写。
 
 ## 6. 数据集纪律

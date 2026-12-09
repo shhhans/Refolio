@@ -321,16 +321,23 @@ def _boundary_f1(gold: PageIR, candidate: PageIR) -> float:
     stream* (text-bearing body blocks in reading order, tokens joined by
     whitespace boundaries). A boundary is the stream word index where a
     non-first block starts; the score is the F1 over the gold vs candidate
-    boundary sets. This measures ONLY where the text flow is cut or joined:
+    boundary sets, matched at ABSOLUTE word offsets in each stream. This
+    measures ONLY where the text flow is cut or joined:
 
-    - a pure block split/merge (same total text) keeps the word stream
-      identical, so the surviving gold cuts match exactly and each invented
-      (or lost) cut costs precision/recall — a lone block wrongly split, or
-      two blocks wrongly merged, score 0.0;
-    - missing/extra content or mislayered blocks leave the boundary signal
-      comparatively intact while :func:`body_furniture_f1` collapses, so the
-      two defect classes stay clearly distinguishable and this dimension no
-      longer duplicates the content-multiset signal.
+    - a split/merge at whitespace boundaries (the realistic parser-defect
+      case) preserves the token stream exactly, so the surviving gold cuts
+      match precisely and each invented (or lost) cut costs
+      precision/recall — a lone block wrongly split, or two blocks wrongly
+      merged, score 0.0;
+    - when content itself changes (missing/extra/rewritten text) the two
+      streams differ and offsets shift: boundary matches then become
+      approximate (offsets can coincide by chance) — content damage is
+      measured by :func:`body_furniture_f1` / :func:`reading_order_score`,
+      so this dimension stays complementary to the content-multiset signal
+      instead of duplicating it;
+    - mislayered blocks (body ↔ furniture) leave the boundary signal
+      untouched while the furniture signal collapses, keeping the two
+      defect classes clearly distinguishable.
 
     Edge cases: no text-bearing body blocks on either side (image-only or
     empty pages) and identical single-block segmentation have no boundaries

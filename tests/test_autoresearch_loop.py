@@ -294,6 +294,26 @@ def test_ledger_corrupt_row_is_error(tmp_path: Path) -> None:
         read_ledger(path)
 
 
+def test_ledger_unknown_decision_is_error(tmp_path: Path) -> None:
+    """R1 rework: decisions are validated against the fixed vocabulary."""
+    path = tmp_path / "results.tsv"
+    init_ledger(path)
+    append_row(path, _row(decision="keep"))
+    # hand-forge an illegal decision into the file (state tampering)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    fields = lines[1].split("\t")
+    fields[4] = " KEEP "
+    lines[1] = "\t".join(fields)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(LedgerError, match="unknown decision"):
+        read_ledger(path)
+    fields[4] = "super_keep"
+    lines[1] = "\t".join(fields)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(LedgerError, match="unknown decision"):
+        read_ledger(path)
+
+
 def test_ledger_wrong_header_is_error(tmp_path: Path) -> None:
     path = tmp_path / "results.tsv"
     path.write_text("a\tb\tc\n", encoding="utf-8")
@@ -616,6 +636,95 @@ def test_eval_refuses_corrupt_ledger(dev_dataset: Path, tmp_path: Path) -> None:
     ledger.write_text(LEDGER_HEADER + "\nbroken\n", encoding="utf-8")
     with pytest.raises(LedgerError, match="13 tab-separated"):
         run_experiment(dev_dataset, strategy="noop", ledger_path=ledger, budget=BudgetConstraint())
+
+
+# ======================================================================
+# R1 rework: ledger isolation guards (dev/holdout ledgers never mix)
+# ======================================================================
+def test_eval_refuses_ledger_containing_holdout_rows(
+    dev_dataset: Path, tmp_path: Path
+) -> None:
+    """A Dev ledger that somehow holds a holdout row must fail-closed."""
+    ledger = tmp_path / "results.tsv"
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=ledger).exit_code == 0
+    append_row(
+        ledger,
+        _row(exp_id="exp-001", strategy="noop", split="holdout", decision="holdout_pass"),
+    )
+    with pytest.raises(ExperimentError, match="holdout-split rows"):
+        run_experiment(
+            dev_dataset,
+            strategy="noop",
+            ledger_path=ledger,
+            budget=BudgetConstraint(min_quality_gain=0.0),
+        )
+
+
+def test_eval_surface_violation_row_records_zero_cost(
+    dev_dataset: Path, tmp_path: Path
+) -> None:
+    """The guard's early-exit row never ran: zero consumption => est 0.0
+    (the empty cost cell is reserved for unpriced real consumption)."""
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "src/refolio/eval/scoring.py").write_text("# tampered\n", encoding="utf-8")
+    ledger = tmp_path / "results.tsv"
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=ledger).exit_code == 0
+
+    def must_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("the judge must not run when the surface guard rejects")
+
+    monkeypatched = pytest.MonkeyPatch()
+    monkeypatched.setattr("refolio.autoresearch.loop.run_evaluation", must_not_run)
+    try:
+        outcome = run_experiment(
+            dev_dataset,
+            strategy="noop",
+            ledger_path=ledger,
+            budget=BudgetConstraint(),
+            base_ref="HEAD",
+            repo_dir=repo,
+        )
+    finally:
+        monkeypatched.undo()
+    assert outcome.exit_code == 2
+    rows = read_ledger(ledger)
+    assert rows[1].decision == "revert"
+    assert rows[1].total_tokens == 0
+    assert rows[1].est_cost_usd == 0.0
+    assert rows[1].reason.startswith("surface_violation")
+
+
+def test_verify_holdout_refuses_dev_ledger(
+    holdout_dataset: Path, dev_dataset: Path, tmp_path: Path
+) -> None:
+    """Passing the Dev ledger to verify-holdout fails closed (no mixing)."""
+    dev_ledger = tmp_path / "results.tsv"
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=dev_ledger).exit_code == 0
+    with pytest.raises(ExperimentError, match="non-holdout-split rows"):
+        verify_holdout(holdout_dataset, strategy="noop", ledger_path=dev_ledger)
+
+
+def test_verify_holdout_accepts_pure_holdout_ledger(
+    holdout_dataset: Path, tmp_path: Path
+) -> None:
+    ledger = tmp_path / "holdout_results.tsv"
+    assert verify_holdout(holdout_dataset, strategy="noop", ledger_path=ledger).exit_code == 0
+    # a second run on the same pure-holdout ledger is fine
+    assert verify_holdout(holdout_dataset, strategy="noop", ledger_path=ledger).exit_code == 0
+    rows = read_ledger(ledger)
+    assert all(r.split == "holdout" for r in rows)
+
+
+def test_eval_accepts_pure_dev_ledger(dev_dataset: Path, tmp_path: Path) -> None:
+    ledger = tmp_path / "results.tsv"
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=ledger).exit_code == 0
+    outcome = run_experiment(
+        dev_dataset,
+        strategy="noop",
+        ledger_path=ledger,
+        budget=BudgetConstraint(min_quality_gain=0.0),
+    )
+    assert outcome.exit_code == 0
 
 
 def test_eval_compares_against_best_keep_row(dev_dataset: Path, tmp_path: Path) -> None:

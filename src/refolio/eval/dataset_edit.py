@@ -3,7 +3,7 @@
 ``refolio eval add-case`` grows a dataset case by case while it is still
 unfrozen:
 
-- a directory without ``manifest.json`` is initialized with the requested
+- a directory without a manifest is initialized with the requested
   ``--split`` (default ``dev``); an existing manifest pins the split and a
   conflicting ``--split`` is rejected;
 - the source must decode as a single-page ``DoclingDocument`` and the gold
@@ -18,9 +18,12 @@ and lock files can count distinct documents.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +34,10 @@ from refolio.core.page_ir import PageIR
 from refolio.eval.dataset import (
     CASES_DIRNAME,
     DATASET_MANIFEST_VERSION,
+    GOLD_FILENAME,
+    MANIFEST_NAME,
+    PAGE_IMAGE_FILENAME,
+    SOURCE_FILENAME,
     SPLITS,
     DatasetManifest,
     DatasetSplit,
@@ -103,9 +110,28 @@ def _validate_gold(path: Path) -> PageIR:
 
 
 def _read_manifest_or_none(root: Path) -> DatasetManifest | None:
-    if not (root / "manifest.json").is_file():
+    if not (root / MANIFEST_NAME).is_file():
         return None
     return parse_manifest(root)
+
+
+def _write_manifest_atomically(root: Path, manifest: DatasetManifest) -> None:
+    """Replace the manifest atomically: write a temp file in the SAME
+    directory (so ``os.replace`` stays on one filesystem) and swap it in —
+    a crash mid-write can never leave a truncated manifest behind."""
+    payload = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+    manifest_path = root / MANIFEST_NAME
+    fd, tmp_name = tempfile.mkstemp(dir=root, prefix=f".{MANIFEST_NAME}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tmp_fh:
+            tmp_fh.write(payload)
+            tmp_fh.flush()
+            os.fsync(tmp_fh.fileno())
+        os.replace(tmp_name, manifest_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def add_case(
@@ -168,13 +194,13 @@ def add_case(
     source_bytes: bytes
     with open(source_path, "rb") as fh:
         source_bytes = fh.read()
-    (case_dir / "source.docling.json").write_bytes(source_bytes)
-    copied.append(f"{CASES_DIRNAME}/{case_id}/source.docling.json")
-    shutil.copyfile(gold_path, case_dir / "gold.page_ir.json")
-    copied.append(f"{CASES_DIRNAME}/{case_id}/gold.page_ir.json")
+    (case_dir / SOURCE_FILENAME).write_bytes(source_bytes)
+    copied.append(f"{CASES_DIRNAME}/{case_id}/{SOURCE_FILENAME}")
+    shutil.copyfile(gold_path, case_dir / GOLD_FILENAME)
+    copied.append(f"{CASES_DIRNAME}/{case_id}/{GOLD_FILENAME}")
     if image_path is not None:
-        shutil.copyfile(image_path, case_dir / "page.png")
-        copied.append(f"{CASES_DIRNAME}/{case_id}/page.png")
+        shutil.copyfile(image_path, case_dir / PAGE_IMAGE_FILENAME)
+        copied.append(f"{CASES_DIRNAME}/{case_id}/{PAGE_IMAGE_FILENAME}")
 
     spec = EvalCaseSpec(
         case_id=case_id,
@@ -193,10 +219,7 @@ def add_case(
         clean_pages=sum(1 for s in cases if s.is_clean_page),
         cases=cases,
     )
-    (root / "manifest.json").write_text(
-        json.dumps(updated.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    _write_manifest_atomically(root, updated)
     return AddCaseSummary(
         dataset_dir=str(root),
         case_id=case_id,

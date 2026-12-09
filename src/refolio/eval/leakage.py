@@ -63,6 +63,10 @@ SCHEMA_IGNORED_LITERALS = frozenset(
     }
 )
 
+#: Casefolded view of the ignore set for case-insensitive filtering
+#: (matching is case-insensitive everywhere).
+_SCHEMA_IGNORED_FOLDED = frozenset(s.casefold() for s in SCHEMA_IGNORED_LITERALS)
+
 #: Structural dataset filenames. A scanned module that mentions them could
 #: read gold answers straight from the dataset directory by name (the
 #: "read-gold-by-filename" bypass), so every occurrence is a hard failure.
@@ -89,7 +93,15 @@ _WHITESPACE_RUN = re.compile(r"\s+")
 
 
 def normalize_literal(value: str) -> str:
-    """Whitespace-collapsed form used both for extraction and matching."""
+    """Whitespace-collapsed form used both for extraction and matching.
+
+    Normalization deliberately does NOT change case: reported fragments keep
+    their original casing (better diagnostics). Case-insensitive comparison
+    happens in the matching path (:func:`scan_file_for_literals`), so a
+    strategy cannot bypass the scan by re-casing a needle — on case-
+    insensitive filesystems (Windows/NTFS/macOS) a literal like
+    ``GOLD.PAGE_IR.JSON`` opens the very same gold file.
+    """
     return _WHITESPACE_RUN.sub(" ", value).strip()
 
 
@@ -190,7 +202,9 @@ def collect_dataset_literals(dataset: EvalDataset) -> dict[str, str]:
                 continue
             if not _HAS_LETTER.search(normalized):
                 continue
-            if normalized in SCHEMA_IGNORED_LITERALS:
+            # generic schema tokens are ignored regardless of casing (the
+            # matching path is case-insensitive too)
+            if normalized.casefold() in _SCHEMA_IGNORED_FOLDED:
                 continue
             literals.setdefault(normalized, case.case_id)
     return literals
@@ -212,15 +226,23 @@ def _code_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
 
 
 def scan_file_for_literals(path: Path, literals: dict[str, str]) -> list[LeakageHit]:
-    """Scan one Python file; return hits (sorted by line)."""
+    """Scan one Python file; return hits (sorted by line).
+
+    Matching is case-insensitive (both sides ``casefold()``-ed): on
+    case-insensitive filesystems a re-cased dataset filename (e.g.
+    ``GOLD.PAGE_IR.JSON``) addresses the same file as the canonical needle,
+    so re-casing must never be a bypass. Reported fragments keep their
+    original casing for diagnostics.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     hits: list[LeakageHit] = []
     for line, code_literal in _code_string_literals(tree):
         normalized_code = normalize_literal(code_literal)
         if not normalized_code:
             continue
+        folded_code = normalized_code.casefold()
         for literal, case_id in sorted(literals.items()):
-            if literal in normalized_code:
+            if literal.casefold() in folded_code:
                 hits.append(
                     LeakageHit(
                         file=str(path),

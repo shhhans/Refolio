@@ -22,32 +22,8 @@ from __future__ import annotations
 import argparse
 
 from refolio.autoresearch.loop import init_baseline, run_experiment, verify_holdout
-from refolio.core.run_config import ModelPricing
 from refolio.eval.report import BudgetConstraint
-
-
-def _parse_pricing(args: argparse.Namespace) -> ModelPricing | None:
-    prompt = getattr(args, "prompt_usd_per_1m", None)
-    completion = getattr(args, "completion_usd_per_1m", None)
-    if prompt is None and completion is None:
-        return None
-    return ModelPricing(prompt_usd_per_1m=prompt, completion_usd_per_1m=completion)
-
-
-def _pricing_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--prompt-usd-per-1m",
-        type=float,
-        default=None,
-        help="model unit price for prompt tokens (USD per 1M); without a full "
-        "price table, token-consuming runs report est_cost_usd=None (fail-closed)",
-    )
-    parser.add_argument(
-        "--completion-usd-per-1m",
-        type=float,
-        default=None,
-        help="model unit price for completion tokens (USD per 1M)",
-    )
+from refolio.service.cli_common import add_pricing_args, parse_pricing
 
 
 def cmd_autoresearch_init(args: argparse.Namespace) -> int:
@@ -55,7 +31,7 @@ def cmd_autoresearch_init(args: argparse.Namespace) -> int:
         args.dataset_dir,
         strategy=args.strategy,
         ledger_path=args.ledger,
-        pricing=_parse_pricing(args),
+        pricing=parse_pricing(args),
         repo_dir=args.repo_dir,
     )
     for line in outcome.render():
@@ -78,7 +54,7 @@ def cmd_autoresearch_eval(args: argparse.Namespace) -> int:
         budget=budget,
         base_ref=args.base_ref,
         repo_dir=args.repo_dir,
-        pricing=_parse_pricing(args),
+        pricing=parse_pricing(args),
     )
     for line in outcome.render():
         print(line)
@@ -90,7 +66,7 @@ def cmd_autoresearch_verify_holdout(args: argparse.Namespace) -> int:
         args.dataset_dir,
         strategy=args.strategy,
         ledger_path=args.ledger,
-        pricing=_parse_pricing(args),
+        pricing=parse_pricing(args),
         repo_dir=args.repo_dir,
     )
     for line in outcome.render():
@@ -119,7 +95,7 @@ def register_autoresearch_parser(sub: argparse._SubParsersAction[argparse.Argume
         default=None,
         help="experiment git repository for the commit column (default: cwd)",
     )
-    _pricing_args(init_cmd)
+    add_pricing_args(init_cmd)
     init_cmd.set_defaults(handler=cmd_autoresearch_init)
 
     eval_cmd = asub.add_parser(
@@ -155,7 +131,7 @@ def register_autoresearch_parser(sub: argparse._SubParsersAction[argparse.Argume
     eval_cmd.add_argument(
         "--max-requests", type=int, default=None, help="total model-request budget"
     )
-    _pricing_args(eval_cmd)
+    add_pricing_args(eval_cmd)
     eval_cmd.set_defaults(handler=cmd_autoresearch_eval)
 
     holdout_cmd = asub.add_parser(
@@ -172,7 +148,7 @@ def register_autoresearch_parser(sub: argparse._SubParsersAction[argparse.Argume
         default=None,
         help="experiment git repository for the commit column (default: cwd)",
     )
-    _pricing_args(holdout_cmd)
+    add_pricing_args(holdout_cmd)
     holdout_cmd.set_defaults(handler=cmd_autoresearch_verify_holdout)
 
 

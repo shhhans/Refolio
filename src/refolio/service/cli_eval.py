@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from refolio.core.run_config import ModelPricing
 from refolio.eval.dataset import load_dataset
 from refolio.eval.dataset_edit import add_case
 from refolio.eval.dataset_lock import DATASET_LOCK_NAME, freeze_dataset, verify_dataset_lock
@@ -26,6 +25,7 @@ from refolio.eval.errors import EvalRunError
 from refolio.eval.import_archive import import_archive
 from refolio.eval.report import EvalReport
 from refolio.eval.runner import resolve_strategy, run_evaluation
+from refolio.service.cli_common import add_pricing_args, parse_pricing
 
 
 def cmd_eval_import_archive(args: argparse.Namespace) -> int:
@@ -87,20 +87,6 @@ def _parse_strategy_param(raw: str) -> tuple[str, Any]:
         return key.strip(), value
 
 
-def _parse_pricing(args: argparse.Namespace) -> ModelPricing | None:
-    """Optional model unit-price table from CLI flags (USD per 1M tokens).
-
-    A partially-specified table is accepted as-is: reports then carry
-    ``pricing_configured=False`` / ``est_cost_usd=None`` for real token
-    consumption (fail-closed) instead of a misleading 0.0.
-    """
-    prompt = getattr(args, "prompt_usd_per_1m", None)
-    completion = getattr(args, "completion_usd_per_1m", None)
-    if prompt is None and completion is None:
-        return None
-    return ModelPricing(prompt_usd_per_1m=prompt, completion_usd_per_1m=completion)
-
-
 def cmd_eval_run(args: argparse.Namespace) -> int:
     try:
         resolve_strategy(args.strategy)
@@ -114,7 +100,7 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    pricing = _parse_pricing(args)
+    pricing = parse_pricing(args)
     dataset = load_dataset(args.dataset_dir)
     # a frozen dataset (dataset.lock.json present) is verified before every
     # run: tampered bytes never reach the judge (fail-closed)
@@ -217,19 +203,7 @@ def register_eval_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         "type, e.g. timeout_s=120 or use_vision=false)",
     )
     run_cmd.add_argument("--output", help="write the full JSON evaluation report here")
-    run_cmd.add_argument(
-        "--prompt-usd-per-1m",
-        type=float,
-        default=None,
-        help="model unit price for prompt tokens (USD per 1M); with the "
-        "completion price this enables est_cost_usd (fail-closed otherwise)",
-    )
-    run_cmd.add_argument(
-        "--completion-usd-per-1m",
-        type=float,
-        default=None,
-        help="model unit price for completion tokens (USD per 1M)",
-    )
+    add_pricing_args(run_cmd)
     run_cmd.add_argument(
         "--verbose",
         action="store_true",
