@@ -15,6 +15,7 @@ dependencies = [
     "fastapi>=0.110",
     "python-multipart>=0.0.9",
     "uvicorn>=0.29",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -24,6 +25,9 @@ dev = [
     "mypy==2.4.1",
     "httpx>=0.27",
 ]
+local-docling = ["docling>=2"]
+render = ["pypdfium2>=4", "pillow>=10"]
+render-mupdf = ["pymupdf>=1.24"]
 
 [project.scripts]
 refolio = "refolio.service.cli:main"
@@ -77,3 +81,21 @@ disallow_any_generics = false
 disallow_untyped_calls = false
 warn_return_any = false
 disable_error_code = ["union-attr", "import-not-found", "no-any-return"]
+
+# Optional heavy dependencies are imported lazily inside functions; they may
+# or may not be installed where mypy runs (CI installs none of them).
+[[tool.mypy.overrides]]
+module = [
+    "docling",
+    "docling.*",
+    "docling_core",
+    "docling_core.*",
+    "pypdfium2",
+    "pypdfium2.*",
+    "PIL",
+    "PIL.*",
+    "fitz",
+    "pymupdf",
+    "pymupdf.*",
+]
+ignore_missing_imports = true

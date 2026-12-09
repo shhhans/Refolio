@@ -1,4 +1,4 @@
-"""Refolio CLI: version, inspect, apply, eval.
+"""Refolio CLI: version, inspect, apply, eval, serve.
 
 - ``refolio version``                 print the package version
 - ``refolio inspect <docling.json>``  decode the PageIR and print a block summary
@@ -7,6 +7,7 @@
 - ``refolio eval import-archive ...`` clean a staged-verification archive into
                                       a standard eval dataset
 - ``refolio eval run ...``            run a strategy over a dataset and judge it
+- ``refolio serve ...``               start the docling-serve compatible HTTP service
 
 Exit codes: 0 success, 1 runtime error, 2 usage error.
 """
@@ -25,6 +26,7 @@ from refolio.core.errors import RefolioError
 from refolio.core.patches import Patch
 from refolio.core.transaction import apply_patches
 from refolio.service.cli_eval import register_eval_parser
+from refolio.service.cli_serve import cmd_serve, register_serve_parser
 from refolio.version import __version__
 
 
@@ -116,6 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     register_eval_parser(sub)
+    register_serve_parser(sub)
     return parser
 
 
@@ -134,7 +137,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         handler = args.handler
     else:
-        handlers = {"version": cmd_version, "inspect": cmd_inspect, "apply": cmd_apply}
+        handlers = {
+            "version": cmd_version,
+            "inspect": cmd_inspect,
+            "apply": cmd_apply,
+            "serve": cmd_serve,
+        }
         handler = handlers[args.command]
     try:
         return handler(args)
