@@ -83,14 +83,30 @@ def _strip_quotes(path: str) -> str:
     return path[1:-1] if len(path) >= 2 and path[0] == path[-1] == '"' else path
 
 
-def _changed_paths(repo_dir: str | Path, base_ref: str) -> list[str]:
+#: Directories whose contents must NEVER be exempted as an in-repo ledger:
+#: immutable judge/loop code, the boundary test, CI and the contract itself.
+PROTECTED_LEDGER_DIRS: tuple[str, ...] = (
+    "src",
+    "tests",
+    "autoresearch",
+    ".github",
+    "docs",
+)
+
+
+def _changed_paths(repo_dir: str | Path, base_ref: str) -> tuple[list[str], set[str]]:
     """Union of ref-to-worktree changes and untracked files (sorted, unique).
+
+    Returns ``(all_changed_paths, untracked_paths)`` — the untracked set is
+    needed by the ledger-exemption logic (an exemption only ever applies to
+    a file git does not track yet).
 
     ``--no-renames`` decomposes renames into delete+add so both the removed
     and the introduced path are surface-checked. Deleted paths count too:
     deleting an immutable-layer file is a violation, not an escape hatch.
     """
     paths: set[str] = set()
+    untracked: set[str] = set()
     diff_out = run_git(repo_dir, "diff", "--name-only", "--no-renames", base_ref)
     for line in diff_out.splitlines():
         line = line.strip()
@@ -101,13 +117,51 @@ def _changed_paths(repo_dir: str | Path, base_ref: str) -> list[str]:
         if not line.strip():
             continue
         entry = line[3:] if len(line) > 3 else ""
+        untracked_entry = line.startswith("??")
         if " -> " in entry:  # rename: check both sides
             old, _, new = entry.partition(" -> ")
             paths.add(_strip_quotes(old.strip()).replace("\\", "/"))
             paths.add(_strip_quotes(new.strip()).replace("\\", "/"))
         elif entry:
-            paths.add(_strip_quotes(entry).replace("\\", "/"))
-    return sorted(paths)
+            normalized = _strip_quotes(entry).replace("\\", "/")
+            paths.add(normalized)
+            if untracked_entry:
+                untracked.add(normalized)
+    return sorted(paths), untracked
+
+
+def ledger_exemption_rel(repo_dir: str | Path, ledger: str | Path) -> str | None:
+    """Repo-relative exemption path for an in-repo ledger, or ``None``.
+
+    The autoresearch loop appends to ``results.tsv`` every round; when the
+    ledger lives inside the repository (e.g. ``--ledger results.tsv``) the
+    guard would flag its own bookkeeping file as an untracked violation and
+    the loop could never ``keep`` again (self-lock). Exactly ONE path is
+    therefore exemptable — and only under ALL of these fail-closed
+    conditions:
+
+    - it resolves to a file INSIDE the repository (outside repos never
+      appear in ``git status`` and need no exemption);
+    - it has the ``.tsv`` suffix (a ledger is tabular bookkeeping; a
+      ``--ledger src/refolio/eval/hack.py`` can never be exempted);
+    - it does NOT sit inside a protected directory
+      (:data:`PROTECTED_LEDGER_DIRS` — symlinked ledgers resolve first, so
+      ``--ledger link-to-src.tsv`` pointing into ``src/`` stays blocked);
+    - it is UNTRACKED (the caller checks against the status-derived
+      untracked set; a committed/staged ledger re-joins the diff and loses
+      the exemption).
+    """
+    ledger_abs = Path(ledger).resolve()
+    if ledger_abs.suffix != ".tsv":
+        return None
+    repo_abs = Path(repo_dir).resolve()
+    try:
+        rel = ledger_abs.relative_to(repo_abs).as_posix()
+    except ValueError:
+        return None  # outside the repository: no exemption needed
+    if rel.split("/")[0] in PROTECTED_LEDGER_DIRS:
+        return None
+    return rel
 
 
 def path_allowed(path: str, allowed_globs: tuple[str, ...]) -> bool:
@@ -120,14 +174,27 @@ def check_surface(
     base_ref: str,
     *,
     allowed_globs: tuple[str, ...] = DEFAULT_ALLOWED_GLOBS,
+    exempt_ledger: str | Path | None = None,
 ) -> SurfaceGuardResult:
     """Verify every change since ``base_ref`` (plus untracked files) stays
-    inside ``allowed_globs``; return the full verdict with violation paths."""
+    inside ``allowed_globs``; return the full verdict with violation paths.
+
+    ``exempt_ledger`` is the path of THIS run's ``--ledger`` file; it is
+    exempted from the violation set only when :func:`ledger_exemption_rel`
+    accepts it (in-repo, ``.tsv``, non-protected) AND git reports it as an
+    untracked file. Everything else — tracked ledgers, protected dirs,
+    non-tsv suffixes — still violates.
+    """
     repo = Path(repo_dir)
     if not repo.is_dir():
         raise SurfaceGuardError(f"repo directory {repo} does not exist")
-    changed = _changed_paths(repo, base_ref)
-    violations = tuple(p for p in changed if not path_allowed(p, allowed_globs))
+    changed, untracked = _changed_paths(repo, base_ref)
+    exempt_rel = ledger_exemption_rel(repo, exempt_ledger) if exempt_ledger is not None else None
+
+    def _exempt(path: str) -> bool:
+        return exempt_rel is not None and path == exempt_rel and path in untracked
+
+    violations = tuple(p for p in changed if not path_allowed(p, allowed_globs) and not _exempt(p))
     return SurfaceGuardResult(
         allowed=not violations,
         base_ref=base_ref,

@@ -84,10 +84,25 @@ class AutoresearchOutcome:
         return lines
 
 
-def _prepare_dataset(dataset_dir: str | Path, *, require_lock: bool) -> EvalDataset:
-    """Load + validate the dataset; verify its lock when one is present."""
+def _prepare_dataset(
+    dataset_dir: str | Path,
+    *,
+    require_lock: bool = False,
+    require_split: str | None = None,
+) -> EvalDataset:
+    """Load + validate the dataset; verify its lock when one is present.
+
+    ``require_split`` pins the manifest split (checked BEFORE the lock
+    requirement so a wrong-split dataset reports the split problem first);
+    ``require_lock=True`` fail-closes on a missing ``dataset.lock.json``.
+    """
     root = Path(dataset_dir)
     dataset = load_dataset(root)
+    if require_split is not None and dataset.split != require_split:
+        raise ExperimentError(
+            f"dataset {dataset_dir} must have split={require_split!r}; "
+            f"manifest records split={dataset.split!r}"
+        )
     lock_present = (root / DATASET_LOCK_NAME).is_file()
     if require_lock and not lock_present:
         raise ExperimentError(
@@ -226,8 +241,11 @@ def run_experiment(
     base_quality = best_keep_quality(rows)
 
     # ---- surface guard first: violations are judged before any eval runs --
+    # the loop's own ledger file is passed as the ONLY exemption candidate:
+    # the guard still requires it to be an untracked, non-protected .tsv
+    # inside the repo (see surface_guard.ledger_exemption_rel)
     if base_ref is not None:
-        guard = check_surface(repo_dir or Path.cwd(), base_ref)
+        guard = check_surface(repo_dir or Path.cwd(), base_ref, exempt_ledger=ledger)
         if not guard.allowed:
             row = LedgerRow(
                 exp_id=next_exp_id(rows),
@@ -300,19 +318,9 @@ def verify_holdout(
 ) -> AutoresearchOutcome:
     """Read-only generalization check on a frozen holdout split."""
     _resolved_strategy(strategy)
-    dataset = _prepare_dataset(dataset_dir, require_lock=False)
-    if dataset.split != "holdout":
-        raise ExperimentError(
-            f"verify-holdout requires split=holdout; dataset {dataset_dir} has "
-            f"split={dataset.split!r}"
-        )
-    root = Path(dataset_dir)
-    if not (root / DATASET_LOCK_NAME).is_file():
-        raise ExperimentError(
-            f"dataset {root} is not frozen (no {DATASET_LOCK_NAME}): a holdout "
-            "verification requires a frozen dataset"
-        )
-    verify_dataset_lock(root)
+    # single enforcement point: split pinned to holdout (checked first) and
+    # the dataset lock required + verified (no duplicated lock logic)
+    dataset = _prepare_dataset(dataset_dir, require_lock=True, require_split="holdout")
     report = _run_judge(dataset, strategy, pricing)
     gate_pass = report.hard_gate_pass_rate == 1.0
     decision = DECISION_HOLDOUT_PASS if gate_pass else DECISION_HOLDOUT_FAIL

@@ -800,7 +800,7 @@ def test_verify_holdout_gate_failure_records_holdout_fail(
 
 
 def test_verify_holdout_requires_holdout_split(dev_dataset: Path, tmp_path: Path) -> None:
-    with pytest.raises(ExperimentError, match="split=holdout"):
+    with pytest.raises(ExperimentError, match=r"must have split='holdout'"):
         verify_holdout(dev_dataset, strategy="noop", ledger_path=tmp_path / "h.tsv")
 
 
@@ -942,3 +942,155 @@ def test_cli_autoresearch_eval_help_shows_gate_flags(
     for flag in ("--base-ref", "--min-delta", "--max-latency-ms", "--max-cost-usd",
                  "--max-tokens", "--max-requests", "--prompt-usd-per-1m"):
         assert flag in out, flag
+# ======================================================================
+# R2 rework: surface guard must not self-lock on the loop's own ledger
+# ======================================================================
+def test_eval_in_repo_ledger_does_not_self_lock(
+    dev_dataset: Path, tmp_path: Path
+) -> None:
+    """--ledger results.tsv at the repo root: init -> strategy tweak ->
+    eval --base-ref HEAD must pass the guard (the ledger's own untracked
+    bookkeeping file must not re-trigger surface_violation forever)."""
+    repo = _make_repo(tmp_path / "repo")
+    ledger = repo / "results.tsv"
+    assert init_baseline(
+        dev_dataset, strategy="noop", ledger_path=ledger, repo_dir=repo
+    ).exit_code == 0
+    assert ledger.is_file()
+    (repo / "src/refolio/strategy/tuned.py").write_text("T = 1\n", encoding="utf-8")
+    outcome = run_experiment(
+        dev_dataset,
+        strategy="noop",
+        ledger_path=ledger,
+        budget=BudgetConstraint(min_quality_gain=0.0),
+        base_ref="HEAD",
+        repo_dir=repo,
+    )
+    assert outcome.exit_code == 0  # keep: no self-lock
+    rows = read_ledger(ledger)
+    assert rows[1].decision == "keep"
+    assert "surface_violation" not in rows[1].reason
+
+
+def test_in_repo_ledger_outside_repo_still_fine(dev_dataset: Path, tmp_path: Path) -> None:
+    """Out-of-repo ledgers (the documented default) are unaffected."""
+    repo = _make_repo(tmp_path / "repo")
+    ledger = tmp_path / "results.tsv"  # outside the repo
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=ledger, repo_dir=repo).exit_code == 0
+    (repo / "src/refolio/strategy/tuned.py").write_text("T = 1\n", encoding="utf-8")
+    outcome = run_experiment(
+        dev_dataset,
+        strategy="noop",
+        ledger_path=ledger,
+        budget=BudgetConstraint(min_quality_gain=0.0),
+        base_ref="HEAD",
+        repo_dir=repo,
+    )
+    assert outcome.exit_code == 0
+
+
+def test_in_repo_ledger_in_protected_dir_is_blocked(
+    dev_dataset: Path, tmp_path: Path
+) -> None:
+    """--ledger src/refolio/eval/sneaky.tsv must still be a violation: the
+    exemption never applies inside protected directories."""
+    repo = _make_repo(tmp_path / "repo")
+    ledger = repo / "src" / "refolio" / "eval" / "sneaky.tsv"
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=ledger, repo_dir=repo).exit_code == 0
+    outcome = run_experiment(
+        dev_dataset,
+        strategy="noop",
+        ledger_path=ledger,
+        budget=BudgetConstraint(),
+        base_ref="HEAD",
+        repo_dir=repo,
+    )
+    assert outcome.exit_code == 2
+    assert outcome.report is None  # rejected before judging
+    rows = read_ledger(ledger)
+    assert rows[1].reason.startswith("surface_violation")
+    assert "src/refolio/eval/sneaky.tsv" in rows[1].reason
+
+
+def test_in_repo_ledger_non_tsv_suffix_is_blocked(tmp_path: Path) -> None:
+    """A protected-dir .py ledger is doubly blocked; and a root-level
+    ledger with a non-.tsv suffix gets no exemption either."""
+    repo = _make_repo(tmp_path / "repo")
+    sneaky_py = repo / "src" / "refolio" / "eval" / "sneaky.py"
+    sneaky_py.write_text("# not a ledger\n", encoding="utf-8")
+    result = check_surface(repo, "HEAD", exempt_ledger=sneaky_py)
+    assert not result.allowed
+    assert "src/refolio/eval/sneaky.py" in result.violations
+
+    root_txt = repo / "results.txt"
+    root_txt.write_text("x\n", encoding="utf-8")
+    result = check_surface(repo, "HEAD", exempt_ledger=root_txt)
+    assert not result.allowed
+    assert set(result.violations) == {"src/refolio/eval/sneaky.py", "results.txt"}
+
+
+def test_tracked_in_repo_ledger_loses_exemption(
+    dev_dataset: Path, tmp_path: Path
+) -> None:
+    """Once the ledger is committed/staged it re-joins the diff: modifying a
+    tracked ledger is a violation (the exemption covers untracked only)."""
+    repo = _make_repo(tmp_path / "repo")
+    ledger = repo / "results.tsv"
+    assert init_baseline(dev_dataset, strategy="noop", ledger_path=ledger, repo_dir=repo).exit_code == 0
+    _git(repo, "add", "results.tsv")
+    _git(repo, "commit", "-m", "track ledger")
+    _git(repo, "add", "results.tsv")  # staged modification after tracking
+    append_row(
+        ledger,
+        _row(
+            exp_id="exp-009",
+            strategy="noop",
+            split="bootstrap",
+            decision="keep",
+            quality_score=0.5,
+            delta_vs_best=0.0,
+        ),
+    )
+    result = check_surface(repo, "HEAD", exempt_ledger=ledger)
+    assert not result.allowed
+    assert result.violations == ("results.tsv",)
+
+
+def test_ledger_exemption_rel_conditions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    from refolio.autoresearch.surface_guard import ledger_exemption_rel
+
+    assert ledger_exemption_rel(repo, repo / "results.tsv") == "results.tsv"
+    # a relative --ledger resolves against the process cwd (matching where
+    # the loop actually writes the file)
+    monkeypatch.chdir(repo)
+    assert ledger_exemption_rel(repo, "./results.tsv") == "results.tsv"
+    assert ledger_exemption_rel(repo, "results.tsv") == "results.tsv"
+    monkeypatch.chdir(tmp_path)
+    assert ledger_exemption_rel(repo, "./results.tsv") is None  # now outside
+    # outside the repo: no exemption needed
+    assert ledger_exemption_rel(repo, tmp_path / "elsewhere.tsv") is None
+    # protected directories: never exempted
+    assert ledger_exemption_rel(repo, repo / "src" / "x.tsv") is None
+    assert ledger_exemption_rel(repo, repo / "tests" / "x.tsv") is None
+    assert ledger_exemption_rel(repo, repo / "autoresearch" / "x.tsv") is None
+    assert ledger_exemption_rel(repo, repo / ".github" / "x.tsv") is None
+    # wrong suffix: never exempted
+    assert ledger_exemption_rel(repo, repo / "results.py") is None
+    assert ledger_exemption_rel(repo, repo / "results.txt") is None
+
+
+def test_symlinked_ledger_into_protected_dir_is_blocked(tmp_path: Path) -> None:
+    """A symlink ledger resolving into src/ resolves to the protected path
+    and keeps the violation (resolve() follows symlinks)."""
+    repo = _make_repo(tmp_path / "repo")
+    target = repo / "src" / "refolio" / "eval" / "sneaky.tsv"
+    target.write_text("", encoding="utf-8")
+    link = repo / "results.tsv"
+    try:
+        link.symlink_to(target)
+    except OSError:  # Windows may need privileges for symlinks
+        pytest.skip("symlink creation unavailable on this host")
+    result = check_surface(repo, "HEAD", exempt_ledger=link)
+    assert not result.allowed
+    assert result.violations == ("src/refolio/eval/sneaky.tsv",)

@@ -55,15 +55,18 @@
    必须落在白名单内，含未提交与未追踪文件）→ 只读评测 → 确定性判定 → 追加记账。
 4. **判定规则（全部满足才 keep）**：
    - Hard Gate 通过率 = 100%（不变量 + 防泄漏全过）；
-   - `BudgetConstraint` 全部满足（延迟/成本/令牌/请求预算；有 token 消耗但未配置定价时
-     fail-closed 判 revert，绝不接受未知成本）；
+   - `BudgetConstraint` 全部满足（延迟/成本/令牌/请求预算；当启用 `max_cost_usd` 成本预算时，
+     有 token 消耗但未配置单价（未知成本）将 fail-closed 拒绝 `keep`，绝不接受未知成本）；
    - `quality_score` 相对账本当前最优 `keep` 行**净提升** `>= min_delta`（默认 0.001）。
 5. **执行判定**：
    - 退出码 `0`（keep）→ 保留改动，进入下一轮；
    - 退出码 `2`（revert，含 `surface_violation`）→ `git reset --hard` / `git revert` 丢弃本轮改动；
    - 退出码 `1`（error）→ 修复配置/环境问题后重跑本轮。
 6. **记账**：每轮（含被 Guard 拒绝的轮次）都在 `results.tsv` 追加一行，13 列固定 schema，
-   由命令自动完成，禁止手改。
+   由命令自动完成，禁止手改。**账本推荐放在仓库外**（如 `$TEMP/results.tsv`，见 §6）；若确实
+   放在仓库内，Surface Guard 仅豁免「本次 `--ledger` 解析路径、未被 git 追踪、不在受保护目录
+   （`src/` / `tests/` / `autoresearch/` / `.github/` / `docs/`）内、且后缀为 `.tsv`」的单个账本文件，
+   一旦提交进 git（被追踪）即失去豁免、改动会再次触发 `surface_violation`。
 7. **Holdout 纪律**：常规 Dev 迭代**绝不接触 Holdout**。每完成一批 keep（例如每 5～10 轮、
    或每个功能段落收尾时），在冻结的 Holdout 上做**只读**泛化验证：
    ```bash
@@ -99,9 +102,12 @@
   空列 ⇔ 有真实 token 消耗但未配置定价（fail-closed，绝不写误导性 0.0）；
 - Dev 账本与 Holdout 账本分开（`--ledger` 指向不同文件），互不混写。
 
-## 6. 数据集纪律
+## 6. 数据集与账本纪律
 
 - Dev / Holdout 按**文档维度**划分（`--doc-id`）：同一文档的所有页永远在同一侧；
 - Holdout 在首次划分后立即 `refolio eval freeze` 冻结；此后任何字节变化都会被
   `verify-dataset` / `verify-holdout` fail-closed 拦截；
-- 数据集永远放在仓库外（如 `$TEMP`），严禁提交真实样本进 Git。
+- **数据集永远放在仓库外**（如 `$TEMP`），严禁提交真实样本进 Git；
+- **实验账本同样推荐放在仓库外**（如 `$TEMP/results.tsv`），绝不提交进 Git；账本内容是
+  实验状态而非源码，入库既污染 diff 又会因被 git 追踪而失去 Surface Guard 的唯一账本豁免
+  （见 §3.6）。若必须放在仓库内，仅允许单个未追踪的 `.tsv` 文件且不得落在受保护目录内。

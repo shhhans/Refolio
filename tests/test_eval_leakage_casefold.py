@@ -97,3 +97,34 @@ def test_real_trees_still_clean_with_casefold_matching(tmp_path: Path) -> None:
     assert report.passed, f"false positives: {report.hits}"
     full_report = run_leakage_check(load_dataset(root))
     assert full_report.passed
+
+
+def test_bytes_literal_bypass_is_blocked(tmp_path: Path) -> None:
+    """b"GOLD.PAGE_IR.JSON" is scanned too (utf-8 decoded, same matching)."""
+    tree = tmp_path / "refolio"
+    (tree / "strategy").mkdir(parents=True)
+    module = tree / "strategy" / "bytes_bypass.py"
+    module.write_bytes(
+        b'GOLD = b"GOLD.PAGE_IR.JSON"\n'
+        b'NAME = b"source.docling.json"\n'
+        b'PREFIX = b"gold" b".page_ir.json"\n',
+    )
+    report = scan_source_trees(dataset_filename_literals(), src_root=tree)
+    assert not report.passed
+    # two filename hits + the implicit bytes concat b"gold"+b".page_ir.json"
+    # (a single bytes constant containing the needle)
+    assert {h.fragment for h in report.hits} == {
+        "gold.page_ir.json",
+        "source.docling.json",
+    }
+    assert len(report.hits) == 3
+
+
+def test_real_trees_clean_with_bytes_scanning(tmp_path: Path) -> None:
+    """bytes scanning introduces no false positives on the real trees."""
+    root = make_eval_dataset(tmp_path)
+    from refolio.eval.dataset import load_dataset
+    from refolio.eval.leakage import run_leakage_check
+
+    report = run_leakage_check(load_dataset(root))
+    assert report.passed, f"false positives: {report.hits}"

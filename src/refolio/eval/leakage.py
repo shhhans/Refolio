@@ -217,12 +217,16 @@ def _code_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
     """All string constants of one module: plain literals, docstrings and
     f-string constant fragments, each with its line number. ``ast.walk``
     reaches constants inside ``JoinedStr`` nodes, so f-string fragments are
-    covered without special-casing."""
-    return [
-        (node.lineno, node.value)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    ]
+    covered without special-casing. ``bytes`` constants are decoded
+    (``utf-8``, errors ignored) and scanned through the same matching path,
+    so a ``b"GOLD.PAGE_IR.JSON"`` bypass is impossible too."""
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.append((node.lineno, node.value))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+            out.append((node.lineno, node.value.decode("utf-8", errors="ignore")))
+    return out
 
 
 def scan_file_for_literals(path: Path, literals: dict[str, str]) -> list[LeakageHit]:
