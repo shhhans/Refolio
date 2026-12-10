@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from refolio.eval.dataset import load_dataset
 from refolio.eval.leakage import (
     LEAKAGE_MIN_LITERAL_LEN,
@@ -155,3 +157,118 @@ def test_run_leakage_check_end_to_end(tmp_path: Path) -> None:
     assert report.passed
     assert report.dataset_literal_count > 0
     assert len(report.scanned_files) >= 10
+
+
+# ----------------------------------------------------------------------
+# dataset filename needles (issue #5 #2: block read-gold-by-name bypasses)
+# ----------------------------------------------------------------------
+def test_dataset_filename_needles_cover_dataset_contract_files() -> None:
+    from refolio.eval.leakage import DATASET_FILENAME_NEEDLES, dataset_filename_literals
+
+    assert "gold.page_ir.json" in DATASET_FILENAME_NEEDLES
+    assert "source.docling.json" in DATASET_FILENAME_NEEDLES
+    assert "manifest.json" in DATASET_FILENAME_NEEDLES
+    assert "dataset.lock.json" in DATASET_FILENAME_NEEDLES
+    literals = dataset_filename_literals()
+    assert set(literals) == set(DATASET_FILENAME_NEEDLES)
+    assert all(v == "(dataset-filename)" for v in literals.values())
+
+
+def test_filename_needle_in_strategy_tree_is_blocked(tmp_path: Path) -> None:
+    """A strategy that mentions gold/dataset filenames would be able to read
+    answers straight from the dataset directory: it must be intercepted."""
+    from refolio.eval.leakage import dataset_filename_literals, scan_source_trees
+
+    tree = tmp_path / "refolio"
+    (tree / "strategy").mkdir(parents=True)
+    (tree / "strategy" / "by_name.py").write_text(
+        'GOLD = "gold.page_ir.json"\nSOURCE = "source.docling.json"\n',
+        encoding="utf-8",
+    )
+    report = scan_source_trees(dataset_filename_literals(), src_root=tree)
+    assert not report.passed
+    hit_files = {h.file for h in report.hits}
+    assert str(tree / "strategy" / "by_name.py") in hit_files
+    assert all(h.case_id == "(dataset-filename)" for h in report.hits)
+    assert any(h.fragment == "gold.page_ir.json" for h in report.hits)
+
+
+def test_filename_needles_zero_hits_on_real_trees() -> None:
+    """The legitimate core/strategy trees never reference dataset filenames."""
+    from refolio.eval.leakage import dataset_filename_literals, scan_source_trees
+
+    report = scan_source_trees(dataset_filename_literals(), src_root=REPO_SRC)
+    assert report.passed, f"false positives: {report.hits}"
+
+
+def test_run_leakage_check_merges_filename_needles(tmp_path: Path) -> None:
+    from refolio.eval.leakage import DATASET_FILENAME_NEEDLES, run_leakage_check
+
+    root = make_eval_dataset(tmp_path)
+    dataset = load_dataset(root)
+    report = run_leakage_check(dataset)
+    assert report.passed
+    assert report.dataset_literal_count >= len(DATASET_FILENAME_NEEDLES)
+
+
+def test_runner_propagates_leakage_hits_to_every_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the leakage gate fails, every page's hard_gate_failures carries
+    the per-hit detail lines (file:line + fragment), not a bare generic line."""
+    from refolio.eval import runner as runner_module
+    from refolio.eval.leakage import LeakageHit, LeakageReport
+
+    root = make_eval_dataset(tmp_path)
+    dataset = load_dataset(root)
+    hit = LeakageHit(
+        file="src/refolio/strategy/cheat.py",
+        line=7,
+        case_id="case-1",
+        fragment="Orange juice with ice cubes",
+        code_literal="Orange juice with ice cubes",
+    )
+    failed = LeakageReport(
+        passed=False,
+        scanned_files=["cheat.py"],
+        dataset_literal_count=1,
+        hits=[hit],
+    )
+    monkeypatch.setattr(runner_module, "run_leakage_check", lambda _dataset: failed)
+    report, _trace = runner_module.run_evaluation(dataset, strategy_name="noop")
+    assert report.hard_gate_pass_rate == 0.0
+    for page in report.per_page:
+        assert page.quality_score == 0.0
+        assert not page.hard_gate_passed
+        assert page.hard_gate_failures == [
+            "leakage hit in src/refolio/strategy/cheat.py:7 "
+            "(case case-1): Orange juice with ice cubes"
+        ]
+    assert report.leakage_check.hits == [hit]
+
+
+def test_cli_prints_leakage_hit_details(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #5 #1: the CLI terminal summary prints every leakage hit."""
+    from refolio.eval import runner as runner_module
+    from refolio.eval.leakage import LeakageHit, LeakageReport
+    from refolio.service.cli import main
+
+    root = make_eval_dataset(tmp_path)
+    hit = LeakageHit(
+        file="src/refolio/strategy/cheat.py",
+        line=7,
+        case_id="case-1",
+        fragment="Orange juice with ice cubes",
+        code_literal="Orange juice with ice cubes",
+    )
+    failed = LeakageReport(passed=False, scanned_files=["cheat.py"], hits=[hit])
+    monkeypatch.setattr(runner_module, "run_leakage_check", lambda _dataset: failed)
+    code = main(["eval", "run", "--dataset-dir", str(root)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "leakage hits:" in out
+    assert "src/refolio/strategy/cheat.py:7" in out
+    assert "(case case-1)" in out
+    assert "Orange juice with ice cubes" in out

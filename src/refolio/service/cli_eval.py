@@ -19,10 +19,13 @@ from pathlib import Path
 from typing import Any
 
 from refolio.eval.dataset import load_dataset
+from refolio.eval.dataset_edit import add_case
+from refolio.eval.dataset_lock import DATASET_LOCK_NAME, freeze_dataset, verify_dataset_lock
 from refolio.eval.errors import EvalRunError
 from refolio.eval.import_archive import import_archive
 from refolio.eval.report import EvalReport
 from refolio.eval.runner import resolve_strategy, run_evaluation
+from refolio.service.cli_common import add_pricing_args, parse_pricing
 
 
 def cmd_eval_import_archive(args: argparse.Namespace) -> int:
@@ -62,6 +65,11 @@ def _print_report(report: EvalReport) -> None:
             for failure in page.hard_gate_failures:
                 print(f"  [{page.case_id}] {failure}")
         print()
+    if report.leakage_check.hits:
+        print("leakage hits:")
+        for hit in report.leakage_check.hits:
+            print(f"  {hit.file}:{hit.line} (case {hit.case_id}): {hit.fragment}")
+        print()
 
 
 def _fmt(value: float | None) -> str:
@@ -92,9 +100,17 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    pricing = parse_pricing(args)
     dataset = load_dataset(args.dataset_dir)
+    # a frozen dataset (dataset.lock.json present) is verified before every
+    # run: tampered bytes never reach the judge (fail-closed)
+    if (Path(args.dataset_dir) / DATASET_LOCK_NAME).is_file():
+        verify_dataset_lock(args.dataset_dir)
     report, trace = run_evaluation(
-        dataset, strategy_name=args.strategy, strategy_params=strategy_params
+        dataset,
+        strategy_name=args.strategy,
+        strategy_params=strategy_params,
+        model_pricing=pricing,
     )
     if args.verbose:
         for event in trace.events:
@@ -104,6 +120,40 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
         payload = json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2)
         Path(args.output).write_text(payload + "\n", encoding="utf-8")
         print(f"wrote {args.output}")
+    return 0
+
+
+def cmd_eval_freeze(args: argparse.Namespace) -> int:
+    lock = freeze_dataset(args.dataset_dir)
+    print(f"froze {args.dataset_dir}: split={lock.split}, pages={lock.page_count}, "
+          f"docs={lock.doc_count}, clean_pages={lock.clean_pages}, "
+          f"files={len(lock.file_hashes)}")
+    print(f"lock: {Path(args.dataset_dir) / DATASET_LOCK_NAME} (lock_sha256={lock.lock_sha256})")
+    return 0
+
+
+def cmd_eval_verify_dataset(args: argparse.Namespace) -> int:
+    lock = verify_dataset_lock(args.dataset_dir)
+    print(
+        f"dataset lock verified: {args.dataset_dir} "
+        f"(split={lock.split}, pages={lock.page_count}, files={len(lock.file_hashes)}, "
+        f"lock_sha256={lock.lock_sha256[:16]}...)"
+    )
+    return 0
+
+
+def cmd_eval_add_case(args: argparse.Namespace) -> int:
+    summary = add_case(
+        args.dataset_dir,
+        case_id=args.case_id,
+        source_path=args.source,
+        gold_path=args.gold,
+        page_image_path=args.page_image,
+        is_clean_page=args.clean,
+        doc_id=args.doc_id,
+        split=args.split,
+    )
+    print(summary.render())
     return 0
 
 
@@ -153,9 +203,47 @@ def register_eval_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         "type, e.g. timeout_s=120 or use_vision=false)",
     )
     run_cmd.add_argument("--output", help="write the full JSON evaluation report here")
+    add_pricing_args(run_cmd)
     run_cmd.add_argument(
         "--verbose",
         action="store_true",
         help="print the execution trace (source/strategy/freeze/gold ordering)",
     )
     run_cmd.set_defaults(handler=cmd_eval_run)
+
+    freeze_cmd = eval_sub.add_parser(
+        "freeze", help="freeze a dataset: write dataset.lock.json (SHA-256 file hashes)"
+    )
+    freeze_cmd.add_argument("--dataset-dir", required=True, help="dataset directory to freeze")
+    freeze_cmd.set_defaults(handler=cmd_eval_freeze)
+
+    verify_cmd = eval_sub.add_parser(
+        "verify-dataset",
+        help="verify a frozen dataset against dataset.lock.json (fail-closed)",
+    )
+    verify_cmd.add_argument("--dataset-dir", required=True, help="frozen dataset directory")
+    verify_cmd.set_defaults(handler=cmd_eval_verify_dataset)
+
+    add_cmd = eval_sub.add_parser(
+        "add-case",
+        help="append one case (source + gold + optional render) to an unfrozen dataset",
+    )
+    add_cmd.add_argument("--dataset-dir", required=True, help="dataset directory")
+    add_cmd.add_argument("--case-id", required=True, help="new case id (plain directory name)")
+    add_cmd.add_argument("--source", required=True, help="path to the DoclingDocument JSON")
+    add_cmd.add_argument("--gold", required=True, help="path to the gold PageIR JSON")
+    add_cmd.add_argument("--page-image", help="optional single-page render (copied as page.png)")
+    add_cmd.add_argument(
+        "--clean", action="store_true", help="mark the case as a clean page (no-harm gold)"
+    )
+    add_cmd.add_argument(
+        "--doc-id", help="owning document id (keeps pages of one document on one split side)"
+    )
+    add_cmd.add_argument(
+        "--split",
+        choices=("dev", "holdout", "bootstrap"),
+        default=None,
+        help="split tag for a fresh manifest (default: dev); conflicting with an "
+        "existing manifest is rejected",
+    )
+    add_cmd.set_defaults(handler=cmd_eval_add_case)

@@ -25,6 +25,7 @@ from refolio.core.docling_codec import decode_page
 from refolio.core.errors import RefolioError
 from refolio.core.patches import Patch
 from refolio.core.transaction import apply_patches
+from refolio.service.cli_autoresearch import register_autoresearch_parser
 from refolio.service.cli_eval import register_eval_parser
 from refolio.service.cli_serve import cmd_serve, register_serve_parser
 from refolio.version import __version__
@@ -118,6 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     register_eval_parser(sub)
+    register_autoresearch_parser(sub)
     register_serve_parser(sub)
     return parser
 
@@ -134,6 +136,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             eval_parser = getattr(args, "_eval_parser", None)
             if eval_parser is not None:
                 eval_parser.print_help(sys.stderr)
+            return 2
+        handler = args.handler
+    elif args.command == "autoresearch":
+        if getattr(args, "autoresearch_command", None) is None:
+            ar_parser = getattr(args, "_autoresearch_parser", None)
+            if ar_parser is not None:
+                ar_parser.print_help(sys.stderr)
             return 2
         handler = args.handler
     else:

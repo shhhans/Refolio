@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from refolio.core.page_ir import (
@@ -20,6 +22,7 @@ from refolio.core.page_ir import (
 )
 from refolio.eval.scoring import (
     DEFAULT_DIMENSION_WEIGHTS,
+    _boundary_f1,
     aggregate_quality,
     aggregate_weights,
     block_structure_score,
@@ -225,7 +228,9 @@ def test_block_structure_wrong_list_level_penalized() -> None:
 
 
 def test_block_structure_caption_binding() -> None:
-    gold_image = IRBlock(id="img1", kind="image", payload=ImagePayload())
+    gold_image = IRBlock(
+        id="img1", kind="image", payload=ImagePayload(image_uri="figures/one.png")
+    )
     gold_caption = IRBlock(
         id="cap1",
         kind="paragraph",
@@ -233,7 +238,9 @@ def test_block_structure_caption_binding() -> None:
         caption_of="img1",
     )
     gold = _page(gold_image, gold_caption)
-    cand_image = IRBlock(id="img1", kind="image", payload=ImagePayload())
+    cand_image = IRBlock(
+        id="img1", kind="image", payload=ImagePayload(image_uri="figures/one.png")
+    )
     cand_caption = IRBlock(
         id="cap1",
         kind="paragraph",
@@ -241,8 +248,10 @@ def test_block_structure_caption_binding() -> None:
         caption_of="img1",
     )
     assert block_structure_score(gold, _page(cand_image, cand_caption)) == 1.0
-    # caption bound to the wrong target
-    other_image = IRBlock(id="img2", kind="image", payload=ImagePayload())
+    # caption bound to the wrong target (distinct URI -> distinct signature)
+    other_image = IRBlock(
+        id="img2", kind="image", payload=ImagePayload(image_uri="figures/two.png")
+    )
     cand_wrong = IRBlock(
         id="cap1",
         kind="paragraph",
@@ -539,3 +548,193 @@ def test_table_structure_none_renormalized_in_page_score() -> None:
     )
     assert score.table_structure_score is None
     assert score.quality_score == 1.0
+
+# ----------------------------------------------------------------------
+# _boundary_f1: true split/merge boundary alignment (issue #5 hardening)
+# ----------------------------------------------------------------------
+def test_boundary_f1_identical_segmentation_scores_one() -> None:
+    """Same blocks, same cuts -> perfect boundary alignment."""
+    gold = _page(_para("hello world"), _para("second part"), _para("third part"))
+    cand = _page(_para("hello world"), _para("second part"), _para("third part"))
+    assert _boundary_f1(gold, cand) == 1.0
+
+
+def test_boundary_f1_single_block_identical_scores_one() -> None:
+    """A single body block has no internal boundary: 0/0 must score 1.0."""
+    gold = _page(_para("one single block of prose"))
+    cand = _page(_para("one single block of prose"))
+    assert _boundary_f1(gold, cand) == 1.0
+
+
+def test_boundary_f1_no_body_text_scores_one() -> None:
+    """Image-only (or empty) pages carry no text boundaries on either side."""
+    image = IRBlock(id="img", kind="image", payload=ImagePayload())
+    assert _boundary_f1(_page(image), _page(image)) == 1.0
+    assert _boundary_f1(_page(), _page()) == 1.0
+
+
+def test_boundary_f1_lone_block_wrongly_split_scores_zero() -> None:
+    """Splitting the only gold block in two makes every boundary unmatched."""
+    gold = _page(_para("hello world"))
+    cand = _page(_para("hello"), _para("world"))
+    assert _boundary_f1(gold, cand) == 0.0
+
+
+def test_boundary_f1_two_blocks_wrongly_merged_scores_zero() -> None:
+    """Merging the only two gold blocks erases the gold boundary."""
+    gold = _page(_para("hello"), _para("world"))
+    cand = _page(_para("hello world"))
+    assert _boundary_f1(gold, cand) == 0.0
+
+
+def test_boundary_f1_split_matches_surviving_cut() -> None:
+    """A whitespace-boundary split preserves the unified word stream, so the
+    untouched gold cut is matched (TP) and only the invented cut counts FP."""
+    gold = _page(_para("hello world"), _para("second part"))
+    cand = _page(_para("hello"), _para("world"), _para("second part"))
+    # word stream [hello, world, second, part]: gold cut {2}, cand cuts {1, 2}
+    assert _boundary_f1(gold, cand) == pytest.approx(2 / 3, abs=1e-6)
+
+
+def test_boundary_f1_distinct_from_body_furniture_on_pure_split() -> None:
+    """Split every body block at word boundaries: the content multiset
+    collapses to 0 while the boundary signal keeps partial credit for the
+    surviving gold cuts -> the two signals are clearly distinct."""
+    gold = _page(_para("hello world"), _para("second part"), _para("third part"))
+    cand = _page(
+        _para("hello"),
+        _para("world"),
+        _para("second"),
+        _para("part"),
+        _para("third"),
+        _para("part"),
+    )
+    boundary = _boundary_f1(gold, cand)
+    furniture = body_furniture_f1(gold, cand)
+    assert furniture == 0.0  # no candidate signature matches a gold signature
+    # word stream [hello,world,second,part,third,part]: G={2,4}, C={1..5}
+    # -> TP=2, FP=3, FN=0 -> F1 = 4/7
+    assert boundary == pytest.approx(4 / 7, abs=1e-6)
+    assert boundary > furniture
+
+
+def test_boundary_f1_distinct_from_body_furniture_on_pure_merge() -> None:
+    """Merge adjacent block pairs: boundary keeps the untouched cuts while
+    the content multiset again collapses."""
+    gold = _page(_para("hello"), _para("world"), _para("second"), _para("part"))
+    cand = _page(_para("hello world"), _para("second part"))
+    boundary = _boundary_f1(gold, cand)
+    furniture = body_furniture_f1(gold, cand)
+    assert furniture == 0.0
+    # word stream [hello,world,second,part]: G={1,2,3}, C={2} -> F1 = 0.5
+    assert boundary == pytest.approx(0.5, abs=1e-6)
+    assert boundary > furniture
+
+
+def test_boundary_f1_missing_body_flips_signal_ordering() -> None:
+    """Dropping a whole body block leaves the content multiset mostly
+    intact (high body_furniture_f1) while boundary alignment drops -- the
+    opposite pattern of a pure split/merge, so the two defect classes are
+    distinguishable from the (boundary, furniture) signal pair alone."""
+    gold = _page(_para("alpha"), _para("bravo"), _para("charlie"))
+    missing = _page(_para("alpha"), _para("charlie"))
+    boundary_missing = _boundary_f1(gold, missing)
+    furniture_missing = body_furniture_f1(gold, missing)
+    # word stream gold [alpha,bravo,charlie] G={1,2}; cand [alpha,charlie]
+    # C={1} -> TP=1, FN=1 -> F1 = 2/3
+    assert boundary_missing == pytest.approx(2 / 3, abs=1e-6)
+    assert furniture_missing == pytest.approx(0.8, abs=1e-6)
+    assert boundary_missing < furniture_missing
+    # ...whereas a pure split pushes body_furniture_f1 to 0 with partial
+    # boundary credit: the ordering is exactly reversed
+    split_gold = _page(_para("hello world"), _para("second part"), _para("third part"))
+    split_cand = _page(
+        _para("hello"),
+        _para("world"),
+        _para("second"),
+        _para("part"),
+        _para("third"),
+        _para("part"),
+    )
+    assert _boundary_f1(split_gold, split_cand) > body_furniture_f1(split_gold, split_cand)
+
+
+def test_boundary_f1_multiword_blocks_split_at_spaces() -> None:
+    """Splitting multi-word blocks keeps cut positions comparable through
+    the unified word stream."""
+    gold = _page(_para("alpha bravo"), _para("charlie delta"))
+    cand = _page(_para("alpha"), _para("bravo"), _para("charlie"), _para("delta"))
+    # word stream [alpha,bravo,charlie,delta]: gold cut {2}, cand cuts {1,2,3}
+    assert _boundary_f1(gold, cand) == pytest.approx(0.5, abs=1e-6)
+
+
+def test_boundary_f1_fixture_split_fragments_signal_split(tmp_path: Path) -> None:
+    """On the synthetic defect fixture the NoOp candidate (split fragments)
+    produces materially different boundary vs furniture signals (the old
+    implementation returned the same number for both)."""
+    from refolio.core.docling_codec import decode_page
+    from refolio.eval.dataset import load_dataset
+    from tests.eval_fixtures import make_eval_dataset
+
+    root = make_eval_dataset(tmp_path)
+    dataset = load_dataset(root)
+    gold = dataset.cases[0].load_gold_page_ir()
+    candidate_ir = decode_page(dataset.cases[0].load_source_document())
+    boundary = _boundary_f1(gold, candidate_ir)
+    furniture = body_furniture_f1(gold, candidate_ir)
+    assert abs(boundary - furniture) > 0.1
+
+
+# ----------------------------------------------------------------------
+# score_page: leakage failure details must reach hard_gate_failures
+# ----------------------------------------------------------------------
+def test_score_page_leakage_hits_listed_in_hard_gate_failures() -> None:
+    """Issue #5 #1: per-hit leakage details (file:line + fragment) must be
+    carried into per-page hard_gate_failures, not swallowed by a generic line."""
+    score = score_page(
+        case_id="c",
+        gold=_page(_para("gold text")),
+        candidate=_page(_para("gold text")),
+        invariants_passed=True,
+        invariant_failures=[],
+        leakage_passed=False,
+        leakage_failures=[
+            "leakage hit in src/refolio/strategy/cheat.py:12 (case p079): Revision 11 pending",
+        ],
+        is_clean_page=False,
+    )
+    assert not score.hard_gate_passed
+    assert score.quality_score == 0.0
+    assert score.hard_gate_failures == [
+        "leakage hit in src/refolio/strategy/cheat.py:12 (case p079): Revision 11 pending"
+    ]
+
+
+def test_score_page_leakage_failure_without_details_falls_back() -> None:
+    score = score_page(
+        case_id="c",
+        gold=_page(_para("gold text")),
+        candidate=_page(_para("gold text")),
+        invariants_passed=True,
+        invariant_failures=[],
+        leakage_passed=False,
+        is_clean_page=False,
+    )
+    assert score.hard_gate_failures == ["anti-leakage self-check failed"]
+
+
+def test_score_page_invariant_and_leakage_failures_both_listed() -> None:
+    score = score_page(
+        case_id="c",
+        gold=_page(_para("gold text")),
+        candidate=None,
+        invariants_passed=False,
+        invariant_failures=["transaction rejected"],
+        leakage_passed=False,
+        leakage_failures=["leakage hit in x.py:3 (case c): some fragment here"],
+        is_clean_page=False,
+    )
+    assert score.hard_gate_failures == [
+        "transaction rejected",
+        "leakage hit in x.py:3 (case c): some fragment here",
+    ]

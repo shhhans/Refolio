@@ -72,6 +72,10 @@ class EvalCaseSpec(BaseModel):
     notes: str | None = None
     has_page_image: bool = False
     origin: str | None = None
+    #: Owning document id (Dev/Holdout split hygiene: pages of one document
+    #: stay on the same side of the split; lock files count distinct docs).
+    #: ``None`` means the case is its own document (lock: ``case_id``).
+    doc_id: str | None = None
 
 
 class DatasetManifest(BaseModel):
@@ -191,6 +195,11 @@ def _parse_manifest(root: Path) -> DatasetManifest:
         return DatasetManifest.model_validate(payload)
     except ValueError as exc:
         raise DatasetError(f"invalid dataset manifest: {exc}") from exc
+
+
+def parse_manifest(root: str | Path) -> DatasetManifest:
+    """Read and validate ``manifest.json`` without loading case payloads."""
+    return _parse_manifest(Path(root))
 
 
 def load_dataset(root: str | Path) -> EvalDataset:

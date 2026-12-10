@@ -40,7 +40,7 @@ from refolio.core.audit import AuditRecord, ModelTelemetry
 from refolio.core.docling_codec import decode_page
 from refolio.core.hashing import sha256_of_json
 from refolio.core.page_ir import PageIR
-from refolio.core.run_config import RunConfig, StrategySpec
+from refolio.core.run_config import ModelPricing, RunConfig, StrategySpec
 from refolio.core.transaction import TransactionResult, apply_patches
 from refolio.eval.dataset import EvalCase, EvalDataset
 from refolio.eval.errors import EvalRunError
@@ -164,9 +164,7 @@ def score_case(
     gold = case.load_gold_page_ir()
 
     accepted = frozen.candidate_ir is not None
-    failures = list(
-        _gate_failures_from_audit(accepted, frozen.audit, leakage_passed, leakage_failures)
-    )
+    failures = list(_gate_failures_from_audit(accepted, frozen.audit))
     score = score_page(
         case_id=case_id,
         gold=gold,
@@ -174,6 +172,7 @@ def score_case(
         invariants_passed=accepted and frozen.audit.invariant_report.passed,
         invariant_failures=failures,
         leakage_passed=leakage_passed,
+        leakage_failures=leakage_failures,
         is_clean_page=case.spec.is_clean_page,
         latency_ms=frozen.latency_ms,
         total_tokens=frozen.audit.telemetry.total_tokens,
@@ -183,13 +182,13 @@ def score_case(
     return score
 
 
-def _gate_failures_from_audit(
-    accepted: bool,
-    audit: AuditRecord,
-    leakage_passed: bool,
-    leakage_failures: list[str],
-) -> list[str]:
-    """Hard-gate failure reasons from a frozen audit record."""
+def _gate_failures_from_audit(accepted: bool, audit: AuditRecord) -> list[str]:
+    """Invariant-side hard-gate failure reasons from a frozen audit record.
+
+    Anti-leakage failures are *not* merged here: they flow through the
+    dedicated ``leakage_failures`` channel so every per-hit detail (file,
+    line, fragment) survives into each page's ``hard_gate_failures``.
+    """
     failures: list[str] = []
     if not accepted:
         failures.extend(
@@ -197,8 +196,6 @@ def _gate_failures_from_audit(
         )
     elif not audit.invariant_report.passed:
         failures.extend(audit.invariant_report.violations)
-    if not leakage_passed:
-        failures.extend(leakage_failures)
     return failures
 
 
@@ -235,6 +232,7 @@ def run_evaluation(
     strategy: RepairStrategy | None = None,
     config: RunConfig | None = None,
     strategy_params: dict[str, Any] | None = None,
+    model_pricing: ModelPricing | None = None,
 ) -> tuple[EvalReport, EvalRunTrace]:
     """Run a strategy over a whole dataset and judge every page.
 
@@ -242,16 +240,18 @@ def run_evaluation(
     freezes all candidates (zero gold I/O); phase B then runs the global
     anti-leakage self-check and judges each page against its gold.
 
-    ``strategy_params`` seeds ``RunConfig.strategy.params`` when no explicit
-    ``config`` is provided (the CLI's ``--strategy-param`` surface). Returns
-    the aggregated :class:`EvalReport` plus the execution trace (used by
-    tests to assert the anti-cheating ordering).
+    ``strategy_params`` seeds ``RunConfig.strategy.params`` and
+    ``model_pricing`` seeds ``RunConfig.model_pricing`` when no explicit
+    ``config`` is provided (the CLI's ``--strategy-param`` / pricing
+    surface). Returns the aggregated :class:`EvalReport` plus the execution
+    trace (used by tests to assert the anti-cheating ordering).
     """
     if strategy is None:
         strategy = resolve_strategy(strategy_name)
     strategy_label = strategy.name
     effective_config = config or RunConfig(
-        strategy=StrategySpec(name=strategy_label, params=dict(strategy_params or {}))
+        strategy=StrategySpec(name=strategy_label, params=dict(strategy_params or {})),
+        model_pricing=model_pricing,
     )
 
     trace = EvalRunTrace()
@@ -298,6 +298,7 @@ def run_evaluation(
         total_input_tokens=total_input_tokens,
         total_output_tokens=total_output_tokens,
         run_config_hash=effective_config.config_hash(),
+        pricing=effective_config.model_pricing,
     )
     return report, trace
 

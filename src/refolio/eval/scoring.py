@@ -269,11 +269,88 @@ def reading_order_score(gold: PageIR, candidate: PageIR) -> float:
     return 2.0 * lcs / (len(gold_seq) + len(cand_seq))
 
 
+def _block_stream_words(block: IRBlock) -> list[str]:
+    """Whitespace tokens of one block's reader-visible text.
+
+    Text blocks contribute their normalized text words, lists their item
+    texts and tables their row-major cell texts; image blocks carry no text
+    and contribute nothing.
+    """
+    payload = block.payload
+    if isinstance(payload, (HeadingPayload, ParagraphPayload, FurniturePayload)):
+        return _norm(payload.text).split()
+    if isinstance(payload, ListPayload):
+        words: list[str] = []
+        for item in payload.items:
+            words.extend(_norm(item.text).split())
+        return words
+    if isinstance(payload, TablePayload):
+        words = []
+        for cell in payload.cells:
+            words.extend(_norm(cell.text).split())
+        return words
+    return []  # image payloads carry no reader-visible text
+
+
+def _body_word_boundaries(page: PageIR) -> set[int]:
+    """Word indices where body blocks 2..n start in the unified word stream.
+
+    All text-bearing body blocks in reading order contribute their tokens to
+    one unified word stream; a *boundary* is the stream index where a
+    non-first block begins. Whitespace-boundary block splits and merges
+    preserve this stream exactly, so boundary positions stay directly
+    comparable while only the segmentation changes.
+    """
+    boundaries: set[int] = set()
+    position = 0
+    first = True
+    for block in page.body_blocks():
+        words = _block_stream_words(block)
+        if first and words:
+            first = False
+        elif words:
+            boundaries.add(position)
+        position += len(words)
+    return boundaries
+
+
 def _boundary_f1(gold: PageIR, candidate: PageIR) -> float:
-    """Split/merge alignment F1 over body blocks (kind-agnostic)."""
-    gold_cnt = _counter(content_signature(b) for b in gold.body_blocks())
-    cand_cnt = _counter(content_signature(b) for b in candidate.body_blocks())
-    return _multiset_f1(gold_cnt, cand_cnt)
+    """True split/merge boundary alignment over body blocks (kind-agnostic).
+
+    Both pages are projected onto one unified, order-normalized *word
+    stream* (text-bearing body blocks in reading order, tokens joined by
+    whitespace boundaries). A boundary is the stream word index where a
+    non-first block starts; the score is the F1 over the gold vs candidate
+    boundary sets, matched at ABSOLUTE word offsets in each stream. This
+    measures ONLY where the text flow is cut or joined:
+
+    - a split/merge at whitespace boundaries (the realistic parser-defect
+      case) preserves the token stream exactly, so the surviving gold cuts
+      match precisely and each invented (or lost) cut costs
+      precision/recall — a lone block wrongly split, or two blocks wrongly
+      merged, score 0.0;
+    - when content itself changes (missing/extra/rewritten text) the two
+      streams differ and offsets shift: boundary matches then become
+      approximate (offsets can coincide by chance) — content damage is
+      measured by :func:`body_furniture_f1` / :func:`reading_order_score`,
+      so this dimension stays complementary to the content-multiset signal
+      instead of duplicating it;
+    - mislayered blocks (body ↔ furniture) leave the boundary signal
+      untouched while the furniture signal collapses, keeping the two
+      defect classes clearly distinguishable.
+
+    Edge cases: no text-bearing body blocks on either side (image-only or
+    empty pages) and identical single-block segmentation have no boundaries
+    on both sides and score a perfect 1.0 (no 0/0 division).
+    """
+    gold_bounds = _body_word_boundaries(gold)
+    cand_bounds = _body_word_boundaries(candidate)
+    if not gold_bounds and not cand_bounds:
+        return 1.0
+    tp = len(gold_bounds & cand_bounds)
+    fp = len(cand_bounds - gold_bounds)
+    fn = len(gold_bounds - cand_bounds)
+    return _f1(tp, fp, fn)
 
 
 def _role_accuracy(gold: PageIR, candidate: PageIR) -> float | None:
@@ -555,6 +632,7 @@ def score_page(
     invariant_failures: list[str],
     leakage_passed: bool,
     is_clean_page: bool,
+    leakage_failures: list[str] | None = None,
     latency_ms: float = 0.0,
     total_tokens: int = 0,
     model_requests: int = 0,
@@ -563,12 +641,18 @@ def score_page(
 
     ``candidate=None`` (transaction rejected, no output) is scored against an
     empty candidate PageIR so every dimension stays total and deterministic.
+
+    ``leakage_failures`` carries the per-hit anti-leakage detail lines (file,
+    line, case and fragment) built by the runner; when the leakage gate
+    fails they are merged into ``hard_gate_failures`` verbatim so a failing
+    run always shows exactly which literal was found where — never a bare,
+    undiagnosable "anti-leakage self-check failed" line.
     """
     failures: list[str] = []
     if not invariants_passed:
         failures.extend(invariant_failures or ["core.invariants check failed"])
     if not leakage_passed:
-        failures.append("anti-leakage self-check failed")
+        failures.extend(leakage_failures or ["anti-leakage self-check failed"])
     effective_candidate = candidate if candidate is not None else PageIR()
 
     hard_gate_passed = not failures
