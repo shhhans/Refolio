@@ -213,20 +213,77 @@ def collect_dataset_literals(dataset: EvalDataset) -> dict[str, str]:
 # ----------------------------------------------------------------------
 # source-tree scanning
 # ----------------------------------------------------------------------
+def _fold_constant_expr(node: ast.AST) -> tuple[str, bool] | None:
+    """Fold a pure-constant ``str``/``bytes`` expression into ``(text,
+    all_bytes)``; ``None`` when any part is dynamic (variables, calls,
+    mixed str/bytes concatenation, formatted f-string parts).
+
+    Handles exactly the bypass shapes: ``BinOp(Add)`` chains over pure
+    constants (``"gold" + ".page_ir.json"``, ``b"gold" + b".page_ir.json"``
+    and multi-segment chains) and all-constant ``JoinedStr`` f-strings.
+    """
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value, False
+        if isinstance(node.value, bytes):
+            return node.value.decode("utf-8", errors="ignore"), True
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        all_bytes = True
+        for value in node.values:
+            folded = _fold_constant_expr(value)
+            if folded is None:
+                return None
+            text, is_bytes = folded
+            parts.append(text)
+            all_bytes = all_bytes and is_bytes
+        return "".join(parts), all_bytes
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _fold_constant_expr(node.left)
+        right = _fold_constant_expr(node.right)
+        if left is None or right is None or left[1] != right[1]:
+            return None  # dynamic part or mixed str/bytes addition
+        return left[0] + right[0], left[1]
+    return None
+
+
 def _code_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
-    """All string constants of one module: plain literals, docstrings and
-    f-string constant fragments, each with its line number. ``ast.walk``
-    reaches constants inside ``JoinedStr`` nodes, so f-string fragments are
-    covered without special-casing. ``bytes`` constants are decoded
-    (``utf-8``, errors ignored) and scanned through the same matching path,
-    so a ``b"GOLD.PAGE_IR.JSON"`` bypass is impossible too."""
-    out: list[tuple[int, str]] = []
+    """All string constants of one module with their line numbers.
+
+    Sources: plain ``str``/``bytes`` constants (bytes are utf-8 decoded,
+    errors ignored — the decoded text goes through the same casefold
+    matching path), docstrings, f-string literal fragments, and — for the
+    concatenation bypass — PURE-CONSTANT expressions folded into a single
+    entry at the top-level expression's line (``"gold" + ".page_ir.json"``,
+    multi-segment chains, ``b"gold" + b".page_ir.json"`` and constant
+    f-strings like ``f"gold.page_ir.json"``). Constants consumed by a fold
+    are not emitted again, so one bypass expression yields one hit, not a
+    shower of its sub-literals. Dynamic f-strings are NOT folded; their
+    literal chunks are scanned individually as before.
+    """
+    entries: list[tuple[int, str]] = []
+    covered: set[int] = set()
+
+    def visit(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.expr):  # exprs carry lineno; only they fold
+                folded = _fold_constant_expr(child)
+                if folded is not None:
+                    entries.append((child.lineno, folded[0]))
+                    covered.update(id(sub) for sub in ast.walk(child))
+                    continue
+            visit(child)
+
+    visit(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            out.append((node.lineno, node.value))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
-            out.append((node.lineno, node.value.decode("utf-8", errors="ignore")))
-    return out
+        if id(node) in covered or not isinstance(node, ast.Constant):
+            continue
+        if isinstance(node.value, str):
+            entries.append((node.lineno, node.value))
+        elif isinstance(node.value, bytes):
+            entries.append((node.lineno, node.value.decode("utf-8", errors="ignore")))
+    return entries
 
 
 def scan_file_for_literals(path: Path, literals: dict[str, str]) -> list[LeakageHit]:

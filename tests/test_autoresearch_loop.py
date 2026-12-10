@@ -1096,3 +1096,126 @@ def test_symlinked_ledger_into_protected_dir_is_blocked(tmp_path: Path) -> None:
     # BOTH are violations: the symlink itself resolves into a protected dir
     # (no exemption), and its protected-dir target is an untracked file
     assert set(result.violations) == {"results.tsv", "src/refolio/eval/sneaky.tsv"}
+# ======================================================================
+# R3 authorized hardening (4 guardrail fixes)
+# ======================================================================
+def test_guard_detects_excluded_file_in_protected_dir(tmp_path: Path) -> None:
+    """.git/info/exclude cannot hide an edit inside a protected tree: the
+    guard surfaces ignored-untracked files under the protected code paths."""
+    from refolio.autoresearch.surface_guard import check_surface
+
+    repo = _make_repo(tmp_path / "repo")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.write_text("src/refolio/eval/hack.py\n", encoding="utf-8")
+    (repo / "src/refolio/eval/hack.py").write_text("# hidden judge edit\n", encoding="utf-8")
+    result = check_surface(repo, "HEAD")
+    assert not result.allowed
+    assert "src/refolio/eval/hack.py" in result.violations
+
+
+def test_guard_never_flags_runtime_artifacts(tmp_path: Path) -> None:
+    """__pycache__/*.pyc/.pytest_cache residue from local tooling runs is
+    filtered, even when gitignored inside protected trees."""
+    from refolio.autoresearch.surface_guard import check_surface
+
+    repo = _make_repo(tmp_path / "repo")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.write_text(
+        "src/refolio/eval/__pycache__/foo.pyc\n"
+        "tests/cache/bar.pyo\n"
+        "src/refolio/core/.mypy_cache/junk.json\n",
+        encoding="utf-8",
+    )
+    pycache = repo / "src/refolio/eval/__pycache__"
+    pycache.mkdir()
+    (pycache / "foo.pyc").write_bytes(b"\x00bytecode")
+    (repo / "tests/cache").mkdir()
+    (repo / "tests/cache/bar.pyo").write_bytes(b"\x00bytecode")
+    (repo / "src/refolio/core/.mypy_cache").mkdir()
+    (repo / "src/refolio/core/.mypy_cache/junk.json").write_text("{}", encoding="utf-8")
+    result = check_surface(repo, "HEAD")
+    assert result.allowed, f"false positives: {result.violations}"
+    assert not any(
+        "__pycache__" in p or p.endswith((".pyc", ".pyo")) or ".mypy_cache" in p
+        for p in result.changed_paths
+    )
+
+
+def test_guard_union_survives_worktree_restoration(tmp_path: Path) -> None:
+    """An unauthorized commit made after the base ref stays flagged even
+    after the worktree file is restored to the base version (the old
+    worktree-only diff would have seen nothing)."""
+    from refolio.autoresearch.surface_guard import check_surface
+
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "src/refolio/eval/scoring.py").write_text("# hacked judge\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "evil commit after base")
+    # restore the worktree file (and index) to the base version
+    _git(repo, "checkout", "HEAD~1", "--", "src/refolio/eval/scoring.py")
+    result = check_surface(repo, "HEAD~1")
+    assert not result.allowed
+    assert "src/refolio/eval/scoring.py" in result.violations
+
+
+def test_guard_staged_change_still_flagged(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "src/refolio/eval/scoring.py").write_text("# staged\n", encoding="utf-8")
+    _git(repo, "add", "src/refolio/eval/scoring.py")
+    result = check_surface(repo, "HEAD")
+    assert not result.allowed
+    assert "src/refolio/eval/scoring.py" in result.violations
+
+
+def test_status_uall_unrolls_subdir_ledger(
+    dev_dataset: Path, tmp_path: Path
+) -> None:
+    """git status -uall -z reports exact file paths for new untracked
+    subdirectories, so a subdir ledger (--ledger ledgers/results.tsv) gets
+    the exemption and no longer self-locks the loop."""
+    repo = _make_repo(tmp_path / "repo")
+    ledger = repo / "ledgers" / "results.tsv"
+    assert init_baseline(
+        dev_dataset, strategy="noop", ledger_path=ledger, repo_dir=repo
+    ).exit_code == 0
+    assert ledger.is_file()
+    (repo / "src/refolio/strategy/tuned.py").write_text("T = 1\n", encoding="utf-8")
+    outcome = run_experiment(
+        dev_dataset,
+        strategy="noop",
+        ledger_path=ledger,
+        budget=BudgetConstraint(min_quality_gain=0.0),
+        base_ref="HEAD",
+        repo_dir=repo,
+    )
+    assert outcome.exit_code == 0  # keep: subdir ledger exempted
+    rows = read_ledger(ledger)
+    assert rows[1].decision == "keep"
+
+
+def test_protected_ledger_dirs_match_case_insensitively(tmp_path: Path) -> None:
+    """SRC/x.tsv (Windows-style casing) is still a protected-dir ledger."""
+    from refolio.autoresearch.surface_guard import ledger_exemption_rel
+
+    repo = _make_repo(tmp_path / "repo")
+    assert ledger_exemption_rel(repo, repo / "SRC" / "sneaky.tsv") is None
+    assert ledger_exemption_rel(repo, repo / "Tests" / "sneaky.tsv") is None
+    assert ledger_exemption_rel(repo, repo / "ledgers" / "results.tsv") == (
+        "ledgers/results.tsv"
+    )
+
+
+def test_uppercase_protected_ledger_still_violates(tmp_path: Path) -> None:
+    """SRC/sneaky.tsv (untracked) is NOT exempted: it shows as a violation."""
+    repo = _make_repo(tmp_path / "repo")
+    sneaky = repo / "SRC" / "sneaky.tsv"
+    sneaky.parent.mkdir(parents=True, exist_ok=True)
+    sneaky.write_text("", encoding="utf-8")
+    result = check_surface(repo, "HEAD", exempt_ledger=sneaky)
+    assert not result.allowed
+    # on case-insensitive filesystems git reports the canonical lowercase
+    # path; the casefold-protected first segment is blocked either way
+    assert len(result.violations) == 1
+    violation = result.violations[0].casefold()
+    assert violation.startswith("src/")
+    assert violation.endswith("sneaky.tsv")

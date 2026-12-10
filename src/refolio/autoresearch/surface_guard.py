@@ -1,13 +1,26 @@
 """Surface Guard: machine-enforced Modifiable-Surface discipline.
 
 The autoresearch loop may only ever modify the strategy layer. Given a
-base git ref, the guard collects every path that differs from that ref —
+base git ref, the guard collects every path that differs from that ref as
+the UNION of four sources (R3 hardening):
 
-- committed / staged / unstaged changes (``git diff --name-only <ref>``,
-  renames decomposed so both sides are checked),
-- untracked files (``git status --porcelain``),
+1. ``git diff -z --name-only --no-renames <base> HEAD`` — changes already
+   COMMITTED between the base ref and HEAD (a worktree restored to the
+   base state can no longer hide an unauthorized commit);
+2. ``git diff -z --name-only --no-renames --cached <base>`` — staged
+   changes relative to the base ref;
+3. ``git diff -z --name-only --no-renames <base>`` — unstaged worktree
+   changes relative to the base ref;
+4. ``git status --porcelain -uall -z`` — untracked files, UNROLLED into
+   exact per-file paths (new untracked subdirectories report their files,
+   not the folded directory; NUL separation avoids C-escaping of non-ASCII
+   paths);
+5. ``git ls-files -z --others --ignored --exclude-standard`` over the
+   protected code directories — files hidden from ``git status`` by
+   ``.git/info/exclude`` or ``.gitignore`` rules are still detected
+   (Python runtime caches/bytecode are filtered, never flagged).
 
-— and rejects unless EVERY path falls inside the configured whitelist
+and rejects unless EVERY path falls inside the configured whitelist
 (default: ``src/refolio/strategy/**``). Touching ``core/``, ``eval/``,
 ``autoresearch/``, ``tests/test_layer_boundary.py`` or anything outside the
 whitelist is a hard ``surface_violation`` with the full offending-path list
@@ -19,7 +32,7 @@ from __future__ import annotations
 import fnmatch
 import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from refolio.autoresearch.errors import SurfaceGuardError
 
@@ -29,6 +42,44 @@ DEFAULT_ALLOWED_GLOBS: tuple[str, ...] = ("src/refolio/strategy/**",)
 
 #: Reason token written into ledger rows when the guard rejects a run.
 SURFACE_VIOLATION_REASON = "surface_violation"
+
+#: Directories whose contents must NEVER be exempted as an in-repo ledger:
+#: immutable judge/loop code, the boundary test, CI and the contract itself.
+#: First path segments are compared CASE-INSENSITIVELY (a ``SRC/x.tsv``
+#: ledger is the same directory as ``src/`` on case-insensitive filesystems).
+PROTECTED_LEDGER_DIRS: tuple[str, ...] = (
+    "src",
+    "tests",
+    "autoresearch",
+    ".github",
+    "docs",
+)
+
+#: Pathspecs of the protected code trees whose ignored-untracked files are
+#: surfaced by the guard (``.git/info/exclude`` cannot hide an edit there).
+PROTECTED_SCAN_PATHS: tuple[str, ...] = (
+    "src/refolio/core",
+    "src/refolio/eval",
+    "src/refolio/autoresearch",
+    "src/refolio/service",
+    "tests",
+    "autoresearch",
+    ".github",
+)
+
+#: Python runtime cache directories / bytecode suffixes: local tooling
+#: residue (pytest/mypy/ruff), never a surface violation.
+RUNTIME_ARTIFACT_DIRS: frozenset[str] = frozenset(
+    {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+RUNTIME_ARTIFACT_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
+
+
+def is_runtime_artifact(path: str) -> bool:
+    """True for local tooling residue that must never be flagged."""
+    if PurePosixPath(path).name.endswith(RUNTIME_ARTIFACT_SUFFIXES):
+        return True
+    return any(part in RUNTIME_ARTIFACT_DIRS for part in PurePosixPath(path).parts)
 
 
 @dataclass(frozen=True)
@@ -55,7 +106,11 @@ class SurfaceGuardResult:
 
 
 def run_git(repo_dir: str | Path, *args: str) -> str:
-    """Run one git command in ``repo_dir``; raise on any failure."""
+    """Run one git command in ``repo_dir``; raise on any failure.
+
+    Output is decoded as UTF-8 (``-z`` commands return verbatim,
+    NUL-separated paths).
+    """
     proc = subprocess.run(
         ["git", "-C", str(repo_dir), *args],
         capture_output=True,
@@ -83,50 +138,79 @@ def _strip_quotes(path: str) -> str:
     return path[1:-1] if len(path) >= 2 and path[0] == path[-1] == '"' else path
 
 
-#: Directories whose contents must NEVER be exempted as an in-repo ledger:
-#: immutable judge/loop code, the boundary test, CI and the contract itself.
-PROTECTED_LEDGER_DIRS: tuple[str, ...] = (
-    "src",
-    "tests",
-    "autoresearch",
-    ".github",
-    "docs",
-)
+def _norm(path: str) -> str:
+    return _strip_quotes(path.strip()).replace("\\", "/")
 
 
 def _changed_paths(repo_dir: str | Path, base_ref: str) -> tuple[list[str], set[str]]:
-    """Union of ref-to-worktree changes and untracked files (sorted, unique).
+    """Union of all four change sources: ``(all_changed_paths, untracked)``.
 
-    Returns ``(all_changed_paths, untracked_paths)`` — the untracked set is
-    needed by the ledger-exemption logic (an exemption only ever applies to
-    a file git does not track yet).
-
-    ``--no-renames`` decomposes renames into delete+add so both the removed
-    and the introduced path are surface-checked. Deleted paths count too:
-    deleting an immutable-layer file is a violation, not an escape hatch.
+    See the module docstring for the exact commands. Deleted paths count
+    too: deleting an immutable-layer file is a violation, not an escape
+    hatch. Runtime cache/bytecode artifacts are filtered everywhere.
     """
     paths: set[str] = set()
     untracked: set[str] = set()
-    diff_out = run_git(repo_dir, "diff", "--name-only", "--no-renames", base_ref)
-    for line in diff_out.splitlines():
-        line = line.strip()
-        if line:
-            paths.add(_strip_quotes(line).replace("\\", "/"))
-    status_out = run_git(repo_dir, "status", "--porcelain")
-    for line in status_out.splitlines():
-        if not line.strip():
+
+    def add(path: str, *, is_untracked: bool = False) -> None:
+        normalized = _norm(path)
+        if not normalized or is_runtime_artifact(normalized):
+            return
+        paths.add(normalized)
+        if is_untracked:
+            untracked.add(normalized)
+
+    # 1+2+3: committed-to-HEAD, staged, and worktree changes vs the base ref
+    for diff_args in (
+        (base_ref, "HEAD"),  # committed changes survive worktree restoration
+        ("--cached", base_ref),  # staged changes
+        (base_ref,),  # worktree changes (includes deletions)
+    ):
+        diff_out = run_git(repo_dir, "diff", "-z", "--name-only", "--no-renames", *diff_args)
+        for entry in diff_out.split("\0"):
+            if entry:
+                add(entry)
+
+    # 4: untracked files, unrolled to exact per-file paths (-uall -z)
+    status_out = run_git(repo_dir, "status", "--porcelain", "-uall", "-z")
+    pos = 0
+    while pos < len(status_out):
+        end = status_out.find("\0", pos)
+        if end < 0:
+            break
+        record = status_out[pos:end]
+        pos = end + 1
+        if len(record) < 4:  # "XY " + at least one path char
             continue
-        entry = line[3:] if len(line) > 3 else ""
-        untracked_entry = line.startswith("??")
-        if " -> " in entry:  # rename: check both sides
-            old, _, new = entry.partition(" -> ")
-            paths.add(_strip_quotes(old.strip()).replace("\\", "/"))
-            paths.add(_strip_quotes(new.strip()).replace("\\", "/"))
-        elif entry:
-            normalized = _strip_quotes(entry).replace("\\", "/")
-            paths.add(normalized)
-            if untracked_entry:
-                untracked.add(normalized)
+        xy = record[:2]
+        path = record[3:]
+        if xy[0] in "RC" or xy[1] in "RC":
+            # rename/copy with -z: "XY TO\0FROM\0" — check both sides
+            orig_end = status_out.find("\0", pos)
+            if orig_end < 0:
+                break
+            add(path)
+            add(status_out[pos:orig_end])
+            pos = orig_end + 1
+            continue
+        add(path, is_untracked=(xy == "??"))
+
+    # 5: ignored-untracked files inside the protected code trees (files
+    # hidden from `git status` by .git/info/exclude or .gitignore rules)
+    ignored_out = run_git(
+        repo_dir,
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+        *PROTECTED_SCAN_PATHS,
+    )
+    for entry in ignored_out.split("\0"):
+        if entry:
+            add(entry)
+
     return sorted(paths), untracked
 
 
@@ -144,9 +228,10 @@ def ledger_exemption_rel(repo_dir: str | Path, ledger: str | Path) -> str | None
       appear in ``git status`` and need no exemption);
     - it has the ``.tsv`` suffix (a ledger is tabular bookkeeping; a
       ``--ledger src/refolio/eval/hack.py`` can never be exempted);
-    - it does NOT sit inside a protected directory
-      (:data:`PROTECTED_LEDGER_DIRS` — symlinked ledgers resolve first, so
-      ``--ledger link-to-src.tsv`` pointing into ``src/`` stays blocked);
+    - it does NOT sit inside a protected directory — first path segments
+      are compared case-insensitively against :data:`PROTECTED_LEDGER_DIRS`
+      (symlinked ledgers resolve first, so ``--ledger link-to-src.tsv``
+      pointing into ``src/`` stays blocked; ``SRC/x.tsv`` is ``src/``);
     - it is UNTRACKED (the caller checks against the status-derived
       untracked set; a committed/staged ledger re-joins the diff and loses
       the exemption).
@@ -159,7 +244,8 @@ def ledger_exemption_rel(repo_dir: str | Path, ledger: str | Path) -> str | None
         rel = ledger_abs.relative_to(repo_abs).as_posix()
     except ValueError:
         return None  # outside the repository: no exemption needed
-    if rel.split("/")[0] in PROTECTED_LEDGER_DIRS:
+    first_segment = rel.split("/")[0].casefold()
+    if any(first_segment == protected.casefold() for protected in PROTECTED_LEDGER_DIRS):
         return None
     return rel
 

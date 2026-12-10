@@ -128,3 +128,84 @@ def test_real_trees_clean_with_bytes_scanning(tmp_path: Path) -> None:
 
     report = run_leakage_check(load_dataset(root))
     assert report.passed, f"false positives: {report.hits}"
+
+
+def test_str_concatenation_bypass_is_blocked(tmp_path: Path) -> None:
+    """'gold' + '.page_ir.json' folds into one scanned constant."""
+    from refolio.eval.leakage import dataset_filename_literals, scan_source_trees
+
+    tree = tmp_path / "refolio"
+    (tree / "strategy").mkdir(parents=True)
+    (tree / "strategy" / "concat.py").write_text(
+        'GOLD = "gold" + ".page_ir.json"\n',
+        encoding="utf-8",
+    )
+    report = scan_source_trees(dataset_filename_literals(), src_root=tree)
+    assert not report.passed
+    assert len(report.hits) == 1  # one folded entry, no child spam
+    assert report.hits[0].fragment == "gold.page_ir.json"
+    assert report.hits[0].line == 1
+
+
+def test_multisegment_and_casefolded_concat_blocked(tmp_path: Path) -> None:
+    """Multi-segment chains fold too, and the folded text keeps the same
+    case-insensitive matching."""
+    from refolio.eval.leakage import dataset_filename_literals, scan_source_trees
+
+    tree = tmp_path / "refolio"
+    (tree / "strategy").mkdir(parents=True)
+    (tree / "strategy" / "multi.py").write_text(
+        'A = "go" + "ld." + "page_ir" + ".json"\n'
+        'B = "GO" + "LD." + "PAGE_IR" + ".JSON"\n',
+        encoding="utf-8",
+    )
+    report = scan_source_trees(dataset_filename_literals(), src_root=tree)
+    assert not report.passed
+    assert len(report.hits) == 2
+    assert {h.line for h in report.hits} == {1, 2}
+
+
+def test_bytes_concatenation_bypass_is_blocked(tmp_path: Path) -> None:
+    """b'gold' + b'.page_ir.json' folds and is decoded before matching."""
+    from refolio.eval.leakage import dataset_filename_literals, scan_source_trees
+
+    tree = tmp_path / "refolio"
+    (tree / "strategy").mkdir(parents=True)
+    (tree / "strategy" / "bconcat.py").write_bytes(
+        b'GOLD = b"gold" + b".page_ir.json"\n'
+        b'MIX = b"gold" + ".page_ir.json"\n',  # mixed: not folded, no hit
+    )
+    report = scan_source_trees(dataset_filename_literals(), src_root=tree)
+    assert not report.passed
+    assert len(report.hits) == 1
+    assert report.hits[0].fragment == "gold.page_ir.json"
+
+
+def test_constant_fstring_bypass_is_blocked(tmp_path: Path) -> None:
+    """f'gold.page_ir.json' (no interpolation) folds into one entry, while
+    dynamic f-strings still get their literal chunks scanned."""
+    from refolio.eval.leakage import dataset_filename_literals, scan_source_trees
+
+    tree = tmp_path / "refolio"
+    (tree / "strategy").mkdir(parents=True)
+    (tree / "strategy" / "fstr.py").write_text(
+        'A = f"gold.page_ir.json"\n'
+        'def hint(name):\n'
+        '    return f"open {name} gold.page_ir.json"\n',
+        encoding="utf-8",
+    )
+    report = scan_source_trees(dataset_filename_literals(), src_root=tree)
+    assert not report.passed
+    lines = {h.line for h in report.hits}
+    assert 1 in lines  # constant f-string folded
+    assert any(h.line == 3 for h in report.hits)  # dynamic f-string chunk
+
+
+def test_concat_folding_no_false_positives_on_real_trees(tmp_path: Path) -> None:
+    """Folding adds no false positives to the real core/strategy trees."""
+    root = make_eval_dataset(tmp_path)
+    from refolio.eval.dataset import load_dataset
+    from refolio.eval.leakage import run_leakage_check
+
+    report = run_leakage_check(load_dataset(root))
+    assert report.passed, f"false positives: {report.hits}"

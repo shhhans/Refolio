@@ -65,8 +65,9 @@
 6. **记账**：每轮（含被 Guard 拒绝的轮次）都在 `results.tsv` 追加一行，13 列固定 schema，
    由命令自动完成，禁止手改。**账本推荐放在仓库外**（如 `$TEMP/results.tsv`，见 §6）；若确实
    放在仓库内，Surface Guard 仅豁免「本次 `--ledger` 解析路径、未被 git 追踪、不在受保护目录
-   （`src/` / `tests/` / `autoresearch/` / `.github/` / `docs/`）内、且后缀为 `.tsv`」的单个账本文件，
-   一旦提交进 git（被追踪）即失去豁免、改动会再次触发 `surface_violation`。
+   （`src/` / `tests/` / `autoresearch/` / `.github/` / `docs/`，目录首段匹配大小写不敏感，
+   symlink 按解析后目标判定）内、且后缀为 `.tsv`」的单个账本文件；一旦提交进 git（被追踪）
+   即失去豁免、改动会再次触发 `surface_violation`。
 7. **Holdout 纪律**：常规 Dev 迭代**绝不接触 Holdout**。每完成一批 keep（例如每 5～10 轮、
    或每个功能段落收尾时），在冻结的 Holdout 上做**只读**泛化验证：
    ```bash
